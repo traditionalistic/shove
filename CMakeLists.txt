@@ -1,0 +1,38 @@
+cmake_minimum_required(VERSION 3.16)
+project(shove LANGUAGES C CXX)
+
+find_package(libsais 2.12.3 CONFIG QUIET)
+if(NOT libsais_FOUND)
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(libsais
+        URL https://codeload.github.com/IlyaGrebnov/libsais/tar.gz/refs/tags/v2.12.3
+        URL_HASH SHA256=ebb0c2ef810290642fa16dbea1824608cb42b46447bdadb24a6b252ee7153b2a)
+    FetchContent_MakeAvailable(libsais)
+endif()
+
+add_executable(shove src/shove.cpp)
+target_compile_features(shove PRIVATE cxx_std_20)
+target_compile_options(shove PRIVATE -Wall -Wextra -Wpedantic)
+find_package(Threads REQUIRED)
+target_link_libraries(shove PRIVATE Threads::Threads libsais)
+if(NOT APPLE)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(shove PRIVATE OpenSSL::Crypto)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(codec_test tests/codec.cpp)
+    target_include_directories(codec_test PRIVATE src)
+    target_compile_features(codec_test PRIVATE cxx_std_20)
+    target_link_libraries(codec_test PRIVATE libsais)
+    add_test(NAME codec COMMAND codec_test)
+    find_package(Python3 3.9 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME roundtrip COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/roundtrip.py $<TARGET_FILE:shove>)
+    endif()
+endif()
