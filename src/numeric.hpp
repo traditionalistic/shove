@@ -63,14 +63,19 @@ struct Fit {
         for (int a : v)
             norm += double(a) * a;
         double weight = 1024.0 / (1024.0 + norm + bias * double(target) * target);
+        // The normal matrix is symmetric. Accumulate its upper triangle
+        // in groups of eight so the inner loop has no scalar tail.
         for (unsigned i = 0; i < taps; ++i) {
             double z = weight * v[i];
-            for (unsigned j = 0; j < taps; ++j)
+            for (unsigned j = i & ~7u; j < taps; ++j)
                 a[i][j] += z * v[j];
             a[i][taps] += z * target;
         }
     }
     Row solve() {
+        for (unsigned i = 0; i < taps; ++i)
+            for (unsigned j = 0; j < i; ++j)
+                a[i][j] = a[j][i];
         for (unsigned i = 0; i < taps; ++i)
             a[i][i] += 2.0;
         for (unsigned i = 0; i < taps; ++i) {
@@ -113,7 +118,7 @@ template <Mode mode> Model fit(const int16_t* p, std::size_t n, int w) {
 template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w, const Model& m, Coder& coder) {
     // Estimate the error scale from the same parity and the preceding row.
     unsigned energy[2]{};
-    std::vector<unsigned> row(w);
+    std::vector<unsigned> row(mode == signal ? 0 : w);
     unsigned col = 0;
     for (std::size_t i = 0; i < n; ++i, ++p) {
         Row v;
@@ -124,7 +129,8 @@ template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w,
             z += int(v[j]) * m[ctx][j];
         int pred = p[mode != signal ? -1 : -2] + ((z + 256) >> 9);
         unsigned& q = energy[i & 1];
-        unsigned h = std::bit_width(q + row[col]);
+        // At width two the preceding row already lives in energy[i & 1].
+        unsigned h = std::bit_width(q + (mode == signal ? q : row[col]));
         unsigned ec =
             mode == intensity ? (ctx & 15) + 16 * (h >= 9) : (ctx & 16) + std::min(15u, (h + (ctx & 15)) / 2);
         int error;
@@ -137,8 +143,10 @@ template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w,
             *p = int16_t(pred + error);
         }
         q = q - (q + 3) / 4 + std::abs(error);
-        row[col] = q;
-        if (++col == unsigned(w)) col = 0;
+        if constexpr (mode != signal) {
+            row[col] = q;
+            if (++col == unsigned(w)) col = 0;
+        }
     }
 }
 

@@ -36,10 +36,13 @@ def measure(command, output):
     return f"{seconds:.5f}", f"{mib:.1f}"
 
 
-def commands(exe, source, archive, restored):
+def commands(args, source, archive, restored):
+    exe, baseline = args.exe, args.baseline
     unpack = [exe, "unpack", archive, restored]
     yield "shove", [exe, "pack", source, archive], unpack
     yield "fast", [exe, "pack", "--fast", source, archive], unpack
+    if baseline:
+        yield "baseline", [baseline, "pack", "--fast", source, archive], [baseline, "unpack", archive, restored]
     for label, program, flags in (
         ("zstd3", "zstd", ["-q", "-T1", "-3"]),
         ("zstd19", "zstd", ["-q", "-T1", "-19"]),
@@ -58,8 +61,8 @@ def commands(exe, source, archive, restored):
                     "-method", "5", "-threads", "1", "-noattributes"],
            ["zpaq", "extract", archive, source.name, "-to", restored, "-threads", "1"])
     raw = ["flac", "--silent", "--force-raw-format", "--endian=little", "--sign=signed"]
-    yield ("flac", [*raw, "-8", "--no-padding", "--no-seektable", "--channels=2", "--bps=16",
-                    "--sample-rate=360", "-o", archive, source],
+    yield ("flac", [*raw, "-8", "--no-padding", "--no-seektable", f"--channels={args.flac_channels}",
+                    "--bps=16", f"--sample-rate={args.flac_rate}", "-o", archive, source],
            [*raw, "-d", "-o", restored, archive])
 
 
@@ -68,7 +71,7 @@ def compare(args, name, directory):
     digest = sha256(source)
     # ZPAQ appends its extension when missing. The other encoders accept any name.
     archive, restored = directory / "data.zpaq", directory / "restored"
-    methods = {label: (pack, unpack) for label, pack, unpack in commands(args.exe, source, archive, restored)}
+    methods = {label: (pack, unpack) for label, pack, unpack in commands(args, source, archive, restored)}
     selected = args.only.split(",") if args.only else [
         key for key, (pack, _) in methods.items() if key != "flac" and (key in ("shove", "fast") or shutil.which(pack[0]))
     ]
@@ -92,6 +95,9 @@ def compare(args, name, directory):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--baseline", help="another shove binary to compare in fast mode")
+parser.add_argument("--flac-rate", type=int, default=360, help="sample rate for FLAC on raw s16le (default 360 Hz)")
+parser.add_argument("--flac-channels", type=int, default=2, help="interleaved s16le channels for FLAC (default 2)")
 parser.add_argument("--only", help="comma-separated methods, e.g. fast,zstd3t4,zstd19t4,bsc")
 parser.add_argument("--repeat", type=int, default=1, help="trials per file, reversing method order each time")
 parser.add_argument("exe", help="path to shove")

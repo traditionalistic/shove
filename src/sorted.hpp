@@ -3,11 +3,14 @@
 #include "ans.hpp"
 
 #include <libsais.h>
+#include <functional>
+#include <future>
 #include <numeric>
 
 namespace shove::sorted {
 
 using ans::require;
+constexpr unsigned max_workers = 4;
 constexpr unsigned interval = 65536;
 constexpr unsigned block_size = 12u << 20;
 static_assert(block_size < (1u << 24));
@@ -38,6 +41,31 @@ struct History {
     }
 };
 
+constexpr std::uint64_t ones = 0x0101010101010101ull;
+using Queue = std::array<std::uint64_t, 32>;
+
+// Search eight bytes at a time, shifting the prefix as we go. Borrow can
+// mark later bytes in a word, but the first marked byte is always a match.
+inline unsigned push_front(Queue& queue, unsigned active, Byte s) {
+    auto needle = s * ones;
+    Byte carry = s;
+    for (unsigned base = 0; base < 256; base += 8) {
+        auto& v = queue[base / 8];
+        auto x = v ^ needle;
+        auto matches = (x - ones) & ~x & (ones << 7);
+        auto shifted = (v << 8) | carry;
+        if (matches || base + 8 > active) {
+            unsigned k = std::min(unsigned(std::countr_zero(matches)) / 8, active - base);
+            auto mask = ~std::uint64_t{255} << (8 * k);
+            v = (v & mask) | (shifted & ~mask);
+            return base + k;
+        }
+        carry = Byte(v >> 56);
+        v = shifted;
+    }
+    throw std::logic_error("missing symbol in full queue");
+}
+
 inline Bytes encode(View input) {
     auto size = unsigned(input.size());
     require(size && size <= block_size);
@@ -51,25 +79,36 @@ inline Bytes encode(View input) {
         throw std::runtime_error("block sorting failed");
 
     // A backwards pass gives the exact future rank. Zero means the last use.
-    Byte queue[256]{};
+    Queue queue{};
     unsigned active = 0;
-    Bytes ranks(size);
+    // Store runs backwards in the used half of the sort workspace. A zero
+    // word extends the preceding run by 65535, so even long runs fit.
+    auto limit = coder.workspace() + size;
+    auto runs = limit;
     for (unsigned end = size; end;) {
         Byte s = column[end - 1];
-        auto found = active > 1 && queue[1] == s ? queue + 1 :
-                     active > 2 && queue[2] == s ? queue + 2 :
-                     static_cast<const Byte*>(std::memchr(queue, s, active));
-        unsigned q = found ? unsigned(found - queue) : active++;
-        if (q < 8 && std::endian::native == std::endian::little) {
-            auto v = word(queue), mask = ~std::uint64_t{255} << (8 * q);
-            v = (v & mask) | ((v << 8) & ~mask) | s;
-            std::memcpy(queue, &v, 8);
-        } else {
-            std::memmove(queue + 1, queue, q);
-            queue[0] = s;
+        unsigned q = push_front(queue, active, s);
+        if (q == active) {
+            ++active;
+            q = 0;
         }
+        unsigned start = end;
         do { --end; } while (end && column[end - 1] == s);
-        ranks[end] = found ? Byte(q) : Byte(0);
+        unsigned n = start - end;
+        while (n > UINT16_MAX) {
+            *--runs = 0;
+            n -= UINT16_MAX;
+        }
+        *--runs = std::int32_t((n << 16) | (q << 8) | s);
+    }
+
+    // Each run word becomes at most two tokens written from the other end.
+    auto words = limit - runs;
+    if (words * 2 > size) {
+        auto shifted = coder.workspace() + words;
+        std::memmove(shifted, runs, words * sizeof(*runs));
+        runs = shifted;
+        limit = runs + words;
     }
 
     Bytes out;
@@ -79,21 +118,20 @@ inline Bytes encode(View input) {
         out.push_back(Byte(p >> 16));
     }
     out.push_back(Byte(active - 1));
-    out.insert(out.end(), queue, queue + active);
-    for (unsigned pos = 0; pos < size;) {
-        Byte s = column[pos], q = ranks[pos];
-        unsigned start = pos;
-        do { ++pos; } while (pos < size && column[pos] == s);
-        unsigned n = pos - start;
+    for (unsigned i = 0; i < active; ++i) out.push_back(Byte(queue[i / 8] >> (8 * (i % 8))));
+    while (runs != limit) {
+        auto run = unsigned(*runs++);
+        Byte s = Byte(run), q = Byte(run >> 8);
         unsigned r = std::bit_width(q | 1u) - 1;
         coder.put(history.for_rank(s), q);
         auto context = history.for_length(s, r);
-        unsigned left = n - 1;
-        while (left >= UINT16_MAX) {
+        unsigned n = run >> 16;
+        while (runs != limit && !*runs) {
+            ++runs;
+            n += UINT16_MAX;
             coder.put(context, UINT16_MAX);
-            left -= UINT16_MAX;
         }
-        coder.put(context, std::uint16_t(left));
+        coder.put(context, std::uint16_t((run >> 16) - 1));
         history.update(s, r, n);
     }
     coder.finish(out);
@@ -102,16 +140,24 @@ inline Bytes encode(View input) {
 
 // Each entry packs the previous row index and its byte. All links are built
 // locally, so even a damaged column can only point inside this table.
-inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts) {
-    unsigned n = column.size();
+inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts,
+                     std::array<unsigned, 256> offset, unsigned budget) {
+    unsigned n = column.size(), hole = starts.front();
     auto links = std::make_unique_for_overwrite<std::uint32_t[]>(n + 1);
-    std::array<unsigned, 256> offset{};
-    for (Byte s : column) ++offset[s];
+    // Two independent sets of counters avoid serial increments on long runs.
+    std::array<unsigned, 256> back;
+    std::inclusive_scan(offset.begin(), offset.end(), back.begin(), std::plus{}, 1u);
     std::exclusive_scan(offset.begin(), offset.end(), offset.begin(), 1u);
-    links[starts[0]] = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        Byte s = column[i];
-        links[i + (i >= starts[0])] = (offset[s]++ << 8) | s;
+    links[hole] = 0;
+    for (unsigned i = 0; i < n / 2; ++i) {
+        auto j = n - 1 - i;
+        Byte s = column[i], t = column[j];
+        links[i + (i >= hole)] = (offset[s]++ << 8) | s;
+        links[j + (j >= hole)] = (--back[t] << 8) | t;
+    }
+    if (n & 1) {
+        Byte s = column[n / 2];
+        links[n / 2 + (n / 2 >= hole)] = (offset[s] << 8) | s;
     }
 
     unsigned last = starts.size() - 1;
@@ -123,15 +169,11 @@ inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts) {
     }
     require(pos == starts[last]);
     // Walk independent chains together to hide cache misses.
-    constexpr unsigned lanes = 16;
-    for (unsigned base = 0; base < last; base += lanes) {
-        unsigned count = std::min(lanes, last - base);
+    constexpr unsigned lanes = 20;
+    auto walk = [&](unsigned base, unsigned count) {
         unsigned cursor[lanes];
         std::copy_n(starts.data() + base + 1, count, cursor);
         for (unsigned i = interval; i--;) {
-#if defined(__clang__)
-#pragma clang loop unroll_count(16)
-#endif
             for (unsigned j = 0; j < count; ++j) {
                 auto link = links[cursor[j]];
                 column[(base + j) * interval + i] = Byte(link);
@@ -139,11 +181,21 @@ inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts) {
             }
         }
         for (unsigned j = 0; j < count; ++j) require(cursor[j] == starts[base + j]);
-    }
+    };
+    unsigned workers = std::max(1u, std::min({budget, last / lanes, max_workers}));
+    auto group = [&](unsigned id) {
+        unsigned base = id * lanes;
+        for (; base + lanes <= last; base += workers * lanes) walk(base, lanes);
+        if (base < last) walk(base, last - base);
+    };
+    std::future<void> jobs[max_workers - 1];
+    for (unsigned j = 1; j < workers; ++j) jobs[j - 1] = std::async(std::launch::async, group, j);
+    group(0);
+    for (unsigned j = 1; j < workers; ++j) jobs[j - 1].get();
     return column;
 }
 
-inline Bytes decode(View input, std::size_t size) {
+inline Bytes decode(View input, std::size_t size, unsigned budget = 1) {
     require(size && size <= block_size);
     ans::Reader in{input};
     std::vector<unsigned> starts((size + interval - 1) / interval);
@@ -153,21 +205,23 @@ inline Bytes decode(View input, std::size_t size) {
         require(p && p <= size);
     }
     unsigned active = in.byte() + 1;
-    Byte queue[256]{};
+    Queue queue{};
     bool seen[256]{};
     for (unsigned i = 0; i < active; ++i) {
         Byte s = in.byte();
         require(!seen[s]);
         seen[s] = true;
-        queue[i] = s;
+        queue[i / 8] |= std::uint64_t(s) << (8 * (i % 8));
     }
 
+    auto front = queue[0];
     Bytes column(size);
+    std::array<unsigned, 256> offset{};
     History history(size);
     ans::Decoder coder(in, history.contexts());
     for (unsigned pos = 0; pos < size;) {
         require(active > 0);
-        Byte s = queue[0];
+        Byte s = Byte(front);
         unsigned q = coder.get(history.for_rank(s));
         require(q < active);
         unsigned r = std::bit_width(q | 1u) - 1;
@@ -178,23 +232,34 @@ inline Bytes decode(View input, std::size_t size) {
             n += part;
             require(n <= size - pos);
         } while (part == UINT16_MAX);
-        if (n == 1) column[pos] = s;
-        else std::memset(column.data() + pos, s, n);
+        // Any extra bytes belong to later runs and will be overwritten.
+        if (n <= 8 && pos + 8 <= size) {
+            auto fill = s * ones;
+            std::memcpy(column.data() + pos, &fill, 8);
+        } else {
+            std::memset(column.data() + pos, s, n);
+        }
+        offset[s] += n;
         pos += n;
         history.update(s, r, n);
         if (!q) q = --active;
-        if (q < 8 && std::endian::native == std::endian::little) {
-            auto v = word(queue), mask = ~std::uint64_t{0} << (8 * q);
-            v = (v & (mask << 8)) | ((v >> 8) & ~mask) | (std::uint64_t(s) << (8 * q));
-            std::memcpy(queue, &v, 8);
+        unsigned shift = 8 * (q % 8);
+        auto insert = [&](std::uint64_t v) {
+            auto mask = ~std::uint64_t{0} << shift;
+            return (v & (mask << 8)) | ((v >> 8) & ~mask) | (std::uint64_t(s) << shift);
+        };
+        if (q < 8) {
+            front = insert(front);
         } else {
-            std::memmove(queue, queue + 1, q);
-            queue[q] = s;
+            front = (front >> 8) | (queue[1] << 56);
+            for (unsigned j = 1; j < q / 8; ++j)
+                queue[j] = (queue[j] >> 8) | (queue[j + 1] << 56);
+            queue[q / 8] = insert(queue[q / 8]);
         }
     }
     require(active == 0);
     coder.finish();
-    return inverse(std::move(column), starts);
+    return inverse(std::move(column), starts, offset, budget);
 }
 
 } // namespace shove::sorted

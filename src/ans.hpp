@@ -95,29 +95,35 @@ public:
 
     void finish(Bytes& out) {
         tables(out);
-        auto begin = out.size();
+        // Consume a four-byte token before writing at most two 16-bit words
+        // into its space. A speculative store only counts when we advance p.
+        auto buffer = std::as_writable_bytes(std::span(tokens.get(), count));
+        auto p = buffer.size();
         std::array<std::uint32_t, lanes> states;
         states.fill(lower);
-        auto emit = [&](std::uint32_t& x) {
-            out.push_back(Byte(x >> 8));
-            out.push_back(Byte(x));
-            x >>= 16;
+        auto emit = [&](std::uint32_t& x, bool needed) {
+            buffer[p - 1] = std::byte(x >> 8);
+            buffer[p - 2] = std::byte(x);
+            p -= needed * 2;
+            if (needed) x >>= 16;
         };
         for (auto i = count; i--;) {
             auto& x = states[i % lanes];
             auto t = std::bit_cast<Token>(tokens[i]);
             unsigned bits = std::bit_width(t.value | 8u) - 4;
-            if (x > (UINT32_MAX >> bits)) emit(x);
+            emit(x, x > (UINT32_MAX >> bits));
             x = (x << bits) | (t.value & ((1u << bits) - 1));
             auto [freq, start] = hist[t.context][t.symbol];
-            if ((x >> (32 - precision)) >= freq) emit(x);
+            emit(x, (x >> (32 - precision)) >= freq);
             x = ((x / freq) << precision) + (x % freq) + start;
         }
-        for (unsigned j = lanes; j--;) {
-            emit(states[j]);
-            emit(states[j]);
+        for (auto x : states) {
+            put16(out, x >> 16);
+            put16(out, x);
         }
-        std::reverse(out.begin() + begin, out.end());
+        auto begin = out.size();
+        out.resize(begin + buffer.size() - p);
+        std::memcpy(out.data() + begin, buffer.data() + p, buffer.size() - p);
     }
 };
 

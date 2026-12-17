@@ -113,6 +113,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert round_trip(root, text + b"!", fast=True) == fast
     numeric = round_trip(root, waveform + b"!", fast=True)
     assert numeric[12] == 5
+    # Large differences can still be predictable across stereo samples.
+    stereo = b"".join(struct.pack("<hh", int(7000 * math.cos(i / 4)) + rng.randint(-8, 8),
+                                  int(6100 * math.sin(i / 4)) + rng.randint(-8, 8)) for i in range(16000))
+    assert round_trip(root, stereo, fast=True)[12] == 5
+    # A 514-byte period is beyond the short-copy search and looks like a signal.
+    table = b"".join(struct.pack("<H", i) for i in range(257)) * 256
+    assert round_trip(root, table, fast=True)[12] == 4
     assert round_trip(root, points + b"!", fast=True)[-34:-32] == struct.pack("<H", 1026)
     branch = b"".join(b"\xe8" + struct.pack("<i", 1000000 - 9*i) + b"\x0f\x1f\x44\x33" for i in range(20000))
     assert round_trip(root, branch + b"\xe9\xe8\0\xff\x80", fast=True)[-34:-32] == b"\1\0"
@@ -122,6 +129,16 @@ with tempfile.TemporaryDirectory() as directory:
     tiled = round_trip(root, mixed, fast=True)
     assert tiled[-34:-32] == struct.pack("<H", 513)
     multi = round_trip(root, bytes(12 << 20) + b"trailing block!", fast=True)
+    assert hashlib.sha256(multi).hexdigest() == "8f5d554c5ff04a810579932ffbbb69acfc27bbc020d1680fa2c189e93f3f04ac"
+    # Break a chain inside the second group using a valid row and a fresh CRC.
+    second = 21 + struct.unpack_from("<I", multi, 13)[0]
+    assert multi[12] == 1 and multi[second] == 4
+    broken = bytearray(multi)
+    start = second + 9
+    row = start + 21 * 3
+    broken[row:row+3] = broken[row-3:row]
+    struct.pack_into("<I", broken, second + 5, zlib.crc32(broken[start:-32], 4))
+    reject(root, broken, b"invalid fast stream")
     reject(root, multi[:-33] + bytes([multi[-33] ^ 1]) + multi[-32:], b"damaged block")
     reject(root, fast[:-1] + bytes([fast[-1] ^ 1]), b"file checksum mismatch")
     reject(root, fast + b"x", b"extra data")

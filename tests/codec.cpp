@@ -37,13 +37,18 @@ int main() {
         check(transformed == data);
     }
 
-    // Exercise run-length extensions, partial chains and a full group of 16 chains.
-    for (unsigned n : {1, 2, 255, 256, 65535, 65536, 65537, 131071, 1048577}) {
+    // Fill every slot, then find each rank, including zero and word boundaries.
+    sorted::Queue queue{};
+    for (unsigned i = 0; i < 256; ++i) check(sorted::push_front(queue, i, Byte(255 - i)) == i);
+    for (unsigned i = 0; i < 256; ++i) check(sorted::push_front(queue, 256, Byte(i)) == i);
+
+    // Exercise length extensions, an odd middle row and two full groups plus a tail.
+    for (unsigned n : {1, 2, 255, 256, 65535, 65536, 65537, 131070, 131071, 41 * 65536 + 1}) {
         Bytes block(n);
         for (int pattern = 0; pattern < 3; ++pattern) {
             if (pattern)
                 for (auto& b : block) b = Byte(pattern == 1 ? random() % 7 : random());
-            check(sorted::decode(sorted::encode(block), n) == block);
+            check(sorted::decode(sorted::encode(block), n, 2) == block);
         }
     }
 

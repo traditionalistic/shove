@@ -182,8 +182,10 @@ void convert(bool packing, bool accelerated, Input& input, Input* base, Output& 
     };
 
     // Each worker owns its model. Drain in order so the stream is independent of scheduling.
-    unsigned workers = blocks > 1
-        ? std::clamp(std::thread::hardware_concurrency(), 1u, accelerated ? 4u : 2u) : 1u;
+    unsigned budget = std::clamp(std::thread::hardware_concurrency(), 1u, accelerated ? sorted::max_workers : 2u);
+    unsigned workers = unsigned(std::clamp<std::uint64_t>(blocks, 1, budget));
+    // Spend idle block slots on independent chains of the inverse BWT.
+    unsigned chains = budget / workers;
     auto launch = workers == 1 ? std::launch::deferred : std::launch::async;
     std::deque<std::future<Block>> pending;
     auto drain = [&] {
@@ -211,8 +213,8 @@ void convert(bool packing, bool accelerated, Input& input, Input* base, Output& 
             }));
         } else {
             auto block = read_block(input.stream, size);
-            pending.push_back(std::async(launch, [block = std::move(block), prior = std::move(prior), size, accelerated]() mutable {
-                if (accelerated) return Block{raw, fast::unpack(std::move(block), size)};
+            pending.push_back(std::async(launch, [block = std::move(block), prior = std::move(prior), size, accelerated, chains]() mutable {
+                if (accelerated) return Block{raw, fast::unpack(std::move(block), size, chains)};
                 return Block{raw, unpack_block(std::move(block), size, std::move(prior))};
             }));
         }

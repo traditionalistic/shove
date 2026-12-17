@@ -63,20 +63,15 @@ inline Bytes probe(View data) {
 }
 
 inline bool signal(View sample) {
-    unsigned d1 = 0, d2 = 0, varying = 0;
+    unsigned varying = 0;
     Histogram even{}, odd{};
     for (unsigned i = 2; i < sample.size() / 2; ++i) {
         ++even[sample[i * 2]];
         ++odd[sample[i * 2 + 1]];
-        int v = sample_at(sample, i);
-        unsigned a = std::abs(int(std::int16_t(v - sample_at(sample, i - 1))));
-        unsigned b = std::abs(int(std::int16_t(v - sample_at(sample, i - 2))));
-        d1 += std::bit_width(a);
-        d2 += std::bit_width(b);
-        varying += std::min(a, b) != 0;
+        auto v = sample_at(sample, i);
+        varying += v != sample_at(sample, i - 1) && v != sample_at(sample, i - 2);
     }
-    return std::min(d1, d2) < 7 * sample.size() / 2 && varying > sample.size() / 8
-           && collisions(odd) * 2 > collisions(even) * 3;
+    return varying > sample.size() / 8 && collisions(odd) * 2 > collisions(even) * 3;
 }
 
 // Approximate the cost of a tile by its byte entropy and misses when
@@ -211,7 +206,9 @@ inline Block pack(Bytes data) {
     }
 
     auto sample = data.size() >= tile_size ? probe(data) : Bytes{};
-    if (!sample.empty() && signal(sample)) {
+    // Tables of small integers can look like a waveform but sort much better.
+    if (!sample.empty() && signal(sample) &&
+        numeric::encode(sample).size() < sorted::encode(sample).size()) {
         auto encoded = numeric::encode(data);
         if (encoded.size() < data.size()) return {samples, std::move(encoded)};
         return {raw, std::move(data)};
@@ -237,7 +234,7 @@ inline Block pack(Bytes data) {
     return {raw, std::move(data)};
 }
 
-inline Bytes unpack(Block block, std::size_t size) {
+inline Bytes unpack(Block block, std::size_t size, unsigned workers = 1) {
     if (block.mode == raw) return std::move(block.data);
     if (block.mode == copies) return copy_decode(block.data, size);
     if (block.mode == samples) return numeric::decode(block.data, size);
@@ -248,7 +245,7 @@ inline Bytes unpack(Block block, std::size_t size) {
     auto entries = filter == tiled ? size / tile_size : 0;
     ans::require(data.size() >= entries + 2 && (filter != tiled || entries));
     data = data.first(data.size() - 2);
-    auto output = sorted::decode(data.first(data.size() - entries), size);
+    auto output = sorted::decode(data.first(data.size() - entries), size, workers);
     apply(output, filter, data.last(entries), true);
     return output;
 }
