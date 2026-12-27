@@ -296,11 +296,16 @@ void usage(std::ostream& out) {
     constexpr auto flags = "";
     constexpr auto details = "  Password protection unavailable in this build.\n";
 #endif
-    out << "usage: shove pack [--fast|--experimental]" << flags << " INPUT ARCHIVE\n"
-        << "       shove unpack" << flags << " ARCHIVE OUTPUT\n"
-        << "       shove diff" << flags << " BASE NEW PATCH\n"
-        << "       shove apply" << flags << " BASE PATCH OUTPUT\n"
-        << details;
+    out << "usage: shove pack [--fast|--experimental]" << flags << " [--] INPUT ARCHIVE\n"
+        << "       shove unpack" << flags << " [--] ARCHIVE OUTPUT\n"
+        << "       shove diff" << flags << " [--] BASE NEW PATCH\n"
+        << "       shove apply" << flags << " [--] BASE PATCH OUTPUT\n"
+        << "       shove -h | --help\n\n"
+        << "  --fast            use fast compression (SHV2)\n"
+        << "  --experimental    use experimental compression (SHX1)\n"
+        << details << "  --                end options before a path starting with '-'\n\n"
+        << "The output path must be unused.\n"
+        << "See shove(1) for examples and shove(5) for file formats.\n";
 }
 
 void run(const Options& options) {

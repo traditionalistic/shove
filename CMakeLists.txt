@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(shove LANGUAGES C CXX)
 
+include(GNUInstallDirs)
 find_package(libsais 2.12.3 CONFIG QUIET)
 if(NOT libsais_FOUND)
     include(FetchContent)
@@ -11,6 +12,10 @@ if(NOT libsais_FOUND)
         URL https://codeload.github.com/IlyaGrebnov/libsais/tar.gz/refs/tags/v2.12.3
         URL_HASH SHA256=ebb0c2ef810290642fa16dbea1824608cb42b46447bdadb24a6b252ee7153b2a)
     FetchContent_MakeAvailable(libsais)
+    if(NOT LIBSAIS_BUILD_SHARED_LIB)
+        # A statically linked Shove does not need the bundled SDK installed.
+        set_property(DIRECTORY "${libsais_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+    endif()
 endif()
 
 add_executable(shove src/shove.cpp)
@@ -19,8 +24,6 @@ target_compile_options(shove PRIVATE -Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
 target_link_libraries(shove PRIVATE Threads::Threads libsais)
 
-# Keep plain archives usable on hosts without crypto or terminal support.
-# Distribution builds can require the feature explicitly.
 set(SHOVE_PASSWORDS "AUTO" CACHE STRING "Password-protected archives (AUTO, ON or OFF)")
 set_property(CACHE SHOVE_PASSWORDS PROPERTY STRINGS AUTO ON OFF)
 if(NOT SHOVE_PASSWORDS MATCHES "^(AUTO|ON|OFF)$")
@@ -84,6 +87,12 @@ if(NOT APPLE)
     target_link_libraries(shove PRIVATE OpenSSL::Crypto)
 endif()
 
+install(TARGETS shove RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+foreach(section IN ITEMS 1 5)
+    install(FILES man/shove.${section} DESTINATION "${CMAKE_INSTALL_MANDIR}/man${section}")
+    install(FILES man/ru/shove.${section} DESTINATION "${CMAKE_INSTALL_MANDIR}/ru/man${section}")
+endforeach()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(codec_test tests/codec.cpp)
@@ -94,6 +103,15 @@ if(BUILD_TESTING)
         target_link_libraries(codec_test PRIVATE shove_metal)
     endif()
     add_test(NAME codec COMMAND codec_test)
+
+    find_program(MANDOC_EXECUTABLE mandoc)
+    if(MANDOC_EXECUTABLE)
+        add_test(NAME manuals
+            COMMAND "${MANDOC_EXECUTABLE}" -Tlint -Wwarning
+                man/shove.1 man/shove.5 man/ru/shove.1 man/ru/shove.5
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+
     find_package(Python3 3.9 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME roundtrip COMMAND ${Python3_EXECUTABLE}

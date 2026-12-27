@@ -1,0 +1,208 @@
+.TH SHOVE 1 "2026-12-27" "Shove" "User Commands"
+.SH NAME
+shove \- compress one file or transfer changes between two versions
+.SH SYNOPSIS
+.HP 11
+.B shove pack
+.RB [ \-\-fast " | " \-\-experimental ]
+.RB [ \-p " | " \-\-password\-stdin ]
+.RB [ \-\- ]
+.I input\~archive
+.HP 13
+.B shove unpack
+.RB [ \-p " | " \-\-password\-stdin ]
+.RB [ \-\- ]
+.I archive output
+.HP 11
+.B shove diff
+.RB [ \-p " | " \-\-password\-stdin ]
+.RB [ \-\- ]
+.I base new patch
+.HP 12
+.B shove apply
+.RB [ \-p " | " \-\-password\-stdin ]
+.RB [ \-\- ]
+.I base patch output
+.HP 6
+.B shove
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B shove
+compresses and restores the contents of a single file byte for byte.
+It can also create a binary patch for a recipient who already has
+the exact base file.
+File names, permissions and timestamps are omitted.
+.PP
+All file operands are paths.
+Inputs must be seekable and have a known length.
+A dash is a file name.
+Standard input is reserved for
+.BR \-\-password\-stdin .
+The last operand names a new file.
+.SH COMMANDS
+.TP
+.B pack
+Compress
+.I input
+into a self-contained
+.IR archive .
+The default mode uses context mixing (SHV1).
+.TP
+.B unpack
+Restore
+.I archive
+to
+.IR output .
+The header selects the decoder regardless of the file extension.
+.TP
+.B diff
+Write a
+.I patch
+that reconstructs
+.I new
+from
+.IR base .
+Send the patch and keep the base unchanged.
+.TP
+.B apply
+Use
+.I base
+and
+.I patch
+to produce
+.IR output .
+The length and SHA-256 digest of the entire base must match,
+including any part beyond the end of the new file.
+.SH OPTIONS
+Place options after the command and before the first path.
+.TP
+.B \-\-fast
+Use SHV2 for
+.BR pack .
+This mode favors speed and selects a transform for each block.
+.TP
+.B \-\-experimental
+Use SHX1 for
+.BR pack .
+This mode can exploit long repetitions, structured records, pixel data
+and audio samples.
+Older versions of Shove may be unable to read the result.
+Choose at most one compression mode.
+.TP
+.BR \-p ", " \-\-password
+Prompt on the terminal with echo disabled.
+For
+.B pack
+and
+.BR diff ,
+ask twice and encrypt the archive or patch.
+For
+.B unpack
+and
+.BR apply ,
+require encrypted input and ask once.
+.TP
+.B \-\-password\-stdin
+Read one password from redirected standard input without confirmation.
+A terminal is rejected.
+This option has the same encryption requirements as
+.B \-p
+and cannot be combined with it.
+.TP
+.B \-\-
+End option processing.
+Use this before a first path that begins with a dash.
+.TP
+.BR \-h ", " \-\-help
+Show usage and the availability of password support, then exit.
+Use this option without a command.
+.SH PASSWORDS
+By default,
+.B pack
+and
+.B diff
+produce unencrypted files.
+When an encrypted file is detected,
+.B unpack
+and
+.B apply
+prompt automatically.
+Use an explicit password option to reject unencrypted input.
+Builds without password support refuse encrypted files.
+.PP
+A password contains 1 to 512 bytes, excluding NUL, CR and LF.
+With
+.BR \-\-password\-stdin ,
+a final LF or CRLF is removed.
+Spaces are significant.
+The last line may end at EOF.
+Passwords cannot be supplied as command-line arguments.
+A lost password cannot be recovered by Shove.
+.SH OUTPUT FILES
+The destination directory must exist and support hard links.
+.B shove
+writes a private temporary file named
+.B .shove.XXXXXX
+in that directory.
+It publishes the result with a hard link only after all checks succeed.
+Existing paths, including symbolic links, are never replaced.
+An abrupt termination can leave a temporary file containing decoded data.
+.SH EXIT STATUS
+.TP
+.B 0
+Success, including a help request.
+.TP
+.B 1
+Processing failed.
+Check the diagnostic on standard error for an I/O error, a wrong base,
+an invalid archive or a password error.
+.TP
+.B 2
+Invalid command line.
+.SH EXAMPLES
+Create a fast archive and verify the restored bytes.
+.PP
+.nf
+.RS 4
+shove pack \-\-fast input.bin data.shv
+shove unpack data.shv restored.bin
+cmp input.bin restored.bin
+.RE
+.fi
+.PP
+Protect an experimental archive with a terminal password.
+.PP
+.nf
+.RS 4
+shove pack \-\-experimental \-p report.csv report.she
+shove unpack report.she copy.csv
+.RE
+.fi
+.PP
+Create and apply a patch using a password supplied by a secret file.
+.PP
+.nf
+.RS 4
+shove diff \-\-password\-stdin old new delta < /run/secrets/shove
+shove apply \-\-password\-stdin old delta copy < /run/secrets/shove
+cmp new copy
+.RE
+.fi
+.PP
+Archive a file named
+.BR \-log .
+.PP
+.nf
+.RS 4
+shove pack \-\- \-log log.shv
+.RE
+.fi
+.SH CAVEATS
+Keep the originals while the formats are experimental.
+When decoding untrusted input, limit memory and disk usage externally.
+An unencrypted archive includes checksums for detecting corruption.
+They do not identify the sender.
+.SH SEE ALSO
+.BR cmp (1),
+.BR tar (1),
+.BR shove (5)

@@ -1,0 +1,161 @@
+.TH SHOVE 5 "2026-12-27" "Shove" "File Formats"
+.SH NAME
+shove \- Shove archive, binary patch and password-protected file formats
+.SH DESCRIPTION
+A Shove file contains one byte sequence or a patch for reconstructing one.
+Its first four bytes are an ASCII signature.
+File names, permissions and timestamps are absent.
+The file extension is arbitrary.
+.PP
+All fixed-width integers below are unsigned and little-endian.
+Sizes are in bytes.
+One KiB is 1024 bytes and one MiB is 1048576 bytes.
+.SH SIGNATURES
+.TP
+.B SHV1
+Default archive created by
+.BR "shove pack" .
+The block limit is 64 MiB.
+.TP
+.B SHV2
+Fast archive created by
+.BR "shove pack \-\-fast" .
+The block limit is 12 MiB.
+.TP
+.B SHX1
+Experimental archive created by
+.BR "shove pack \-\-experimental" .
+The block limit is 12 MiB or 256 MiB.
+.TP
+.B SHD1
+Patch created by
+.BR "shove diff" .
+Each block can reference the corresponding 16 MiB block of the base file.
+.TP
+.B SHE1
+Encrypted wrapper around one complete archive or patch.
+See
+.B ENCRYPTION
+below.
+.SH HEADER
+An unencrypted archive or patch starts with its four-byte signature
+followed by the eight-byte size
+.I N
+of the restored file.
+Two formats have additional fields.
+.TP
+.B SHD1
+The next eight bytes hold the exact length of the base file.
+.TP
+.B SHX1
+Only when
+.I N
+exceeds 12 MiB, the next byte selects the block limit.
+Zero selects 12 MiB, one selects 256 MiB.
+Other values are invalid.
+Without this byte the limit is 12 MiB.
+.SH BLOCKS
+If
+.I N
+is zero, the trailer immediately follows the header.
+Otherwise, let
+.I K
+be the result of dividing
+.I N
+by the block limit and rounding up.
+SHV1 uses blocks of
+.I N
+divided by
+.I K
+and rounded up to a whole byte.
+SHV2 and SHX1 round this size up to a multiple of four bytes.
+SHD1 always uses 16 MiB.
+In all formats the last block contains only the remaining bytes.
+Decoded lengths are implicit.
+.PP
+Each block starts with a nine-byte header followed by its payload.
+.PP
+.nf
+.RS 4
+Offset  Bytes  Field
+     0      1  Mode, including any flags
+     1      4  Stored payload length L
+     5      4  CRC-32 of the payload
+     9      L  Payload
+.RE
+.fi
+.PP
+The CRC starts with the mode byte as its initial value, equivalent to
+.BR "zlib.crc32(payload, mode)" .
+For a raw block, L equals the decoded length.
+All other modes require a shorter payload.
+Only SHD1 mode 3 allows L to be zero.
+.SS Common modes
+Mode 0 stores the original bytes.
+Mode 1 stores literal runs and backward copies with distances in bits.
+Copy operations may overlap.
+.SS SHV1 and SHD1
+Mode 2 uses context mixing and range coding.
+Modes 16 through 23 first filter 16-bit samples with strides 1 through 8.
+Modes 32 through 39 filter decimal fields with the same range of strides.
+.PP
+Mode 3 is specific to SHD1.
+An empty payload copies the required prefix of the matching base block.
+Otherwise, a four-byte command length precedes a range-coded stream
+of alignment commands and XOR residuals.
+The command length cannot exceed the decoded block length.
+.SS SHV2 and SHX1
+Mode 4 codes runs after a Burrows-Wheeler transform.
+Mode 5 predicts 16-bit samples.
+Both use interleaved rANS entropy coding.
+.SS SHX1 extensions
+Mode 6 stores a frame of literal parts and optional long-distance copies.
+Modes 7 through 17 and 22 rearrange text or numeric fields.
+Modes 18 through 21 handle rotated words, 24-bit PCM, color triples
+and interpolated stereo PCM, respectively.
+Mode 23 stores field dictionaries and mode 24 stores row templates
+and predicted numeric columns.
+.PP
+Flag 0x40 selects parallel streams in modes 4, 5, 7 through 17
+and 22 through 24.
+Flag 0x80 selects an older rank model.
+The two flags are mutually exclusive.
+Older readers may reject flag 0x40 and modes 23 and 24.
+.SH TRAILER
+SHD1 first stores the 32-byte SHA-256 digest of the entire base file,
+including any unused suffix.
+Every format then stores the 32-byte SHA-256 digest of the restored file.
+Both digests are binary.
+Trailing data is invalid.
+.PP
+An empty standalone archive is 44 bytes.
+A patch producing an empty file is 84 bytes.
+The checksums detect corruption without authenticating the sender.
+.SH ENCRYPTION
+SHE1 encrypts the complete inner file, including its signature, sizes
+and digests.
+The outer file length remains visible.
+The public header is 44 bytes long.
+.PP
+.nf
+.RS 4
+Offset  Bytes  Field
+     0      4  SHE1
+     4     16  Random salt
+    20     24  libsodium secretstream header
+.RE
+.fi
+.PP
+Argon2id 1.3 derives a 32-byte key from the password and salt
+with three passes and a 64 MiB memory limit.
+The stream uses libsodium secretstream XChaCha20-Poly1305.
+Every record authenticates all 44 header bytes as additional data.
+.PP
+Each record holds 256 KiB of plaintext except the last, which may be
+shorter.
+Encryption adds 17 bytes to each record.
+All records use TAG_MESSAGE except the last, which must use TAG_FINAL
+even when full.
+An inner file of size S gains 44 + 17 \(mu ceil(S / 262144) bytes.
+.SH SEE ALSO
+.BR shove (1)
