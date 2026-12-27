@@ -53,8 +53,7 @@ inline std::uint64_t read_int(View& input) {
     throw std::runtime_error("invalid variable-length integer");
 }
 
-// An external reference is indexed densely. Self copies need longer matches to pay for literals.
-// With no external base, only earlier bytes of the target are available to the decoder.
+// Self copies can only reference the decoded prefix and must also pay for literals.
 template<class Visit>
 void find_matches(View base, View target, Visit visit) {
     bool self = base.empty();
@@ -63,9 +62,8 @@ void find_matches(View base, View target, Visit visit) {
     auto entries = self ? base.size() / 2 : base.size();
     auto slots = std::bit_ceil(std::max<std::size_t>(entries, 2));
     std::vector<std::uint32_t> index(slots, UINT32_MAX);
-    // A reference block has at most 2^24 positions. Self copies index
-    // every fourth byte, so a 64 MiB block also leaves a byte for a tag.
-    // Test it in the index before fetching an unrelated source cache line.
+    // Both a 16 MiB reference and a 64 MiB block sampled every fourth byte
+    // fit in 24 bits. The remaining byte rejects collisions before a cache miss.
     unsigned stride_shift = self ? 2 : 0;
     unsigned slot_shift = 64 - std::countr_zero(slots);
     auto tag = base.size() <= (1u << (24 + stride_shift)) ? 0xff000000u : 0u;

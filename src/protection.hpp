@@ -25,13 +25,11 @@ constexpr std::array<Byte, 4> magic{'S', 'H', 'E', '1'};
 
 #ifdef SHOVE_PASSWORDS
 
-// SHE1 fixes both the KDF cost and the record size. Untrusted input cannot
-// select a more expensive KDF or cause an arbitrary allocation.
+// SHE1 fixes the KDF cost and record size so input cannot raise resource limits.
 constexpr std::size_t record_size = 256u << 10;
 constexpr std::size_t overhead = crypto_secretstream_xchacha20poly1305_ABYTES;
 constexpr std::size_t max_password = 512;
 
-// Guard secrets separately from the stream buffers.
 // sodium_free wipes the allocation on every exit, including exceptions.
 template<class T>
 using Secret = std::unique_ptr<T, decltype(&sodium_free)>;
@@ -53,7 +51,8 @@ inline std::size_t read_password(Passphrase& text, Password source, const char* 
     std::size_t n = 0;
     if (source == Password::stdin_line) {
         if (::isatty(STDIN_FILENO))
-            throw std::runtime_error("--password-stdin requires redirected input, use --password for a terminal");
+            throw std::runtime_error(
+                "--password-stdin requires redirected input, use --password for a terminal");
         // Avoid retaining a second copy in a buffered input stream.
         while (n < text.size()) {
             auto count = ::read(STDIN_FILENO, &text[n], 1);
@@ -80,7 +79,8 @@ inline std::size_t read_password(Passphrase& text, Password source, const char* 
     }
     if (!n) throw std::runtime_error("empty password");
     if (n > max_password)
-        throw std::runtime_error("password too long (maximum " + std::to_string(max_password) + " bytes)");
+        throw std::runtime_error("password too long (maximum " + std::to_string(max_password) +
+                                 " bytes)");
     if (std::memchr(text.data(), '\r', n)) throw std::runtime_error("invalid password character");
     return n;
 }
@@ -95,8 +95,8 @@ inline Secret<Key> derive(Password source, const Byte* salt, bool creating) {
             throw std::runtime_error("passwords do not match");
     }
     auto key = secret<Key>();
-    if (crypto_pwhash(key->data(), key->size(), pass->data(), n, salt,
-                      3, 64u << 20, crypto_pwhash_ALG_ARGON2ID13) != 0)
+    if (crypto_pwhash(key->data(), key->size(), pass->data(), n, salt, 3, 64u << 20,
+                      crypto_pwhash_ALG_ARGON2ID13) != 0)
         throw std::runtime_error("cannot derive encryption key");
     return key;
 }
@@ -105,8 +105,7 @@ inline Secret<Key> derive(Password source, const Byte* salt, bool creating) {
     throw std::runtime_error("wrong password or damaged encrypted archive");
 }
 
-// Both directions authenticate the entire public header with every record.
-// The inner archive, including its magic, original length and hashes, is private.
+// Each record authenticates the full public header. The inner header stays encrypted.
 class Stream {
 protected:
     static constexpr auto salt_offset = magic.size();
@@ -127,7 +126,8 @@ protected:
         if (creating) {
             if (crypto_secretstream_xchacha20poly1305_init_push(state.get(), nonce, key->data()) != 0)
                 throw std::runtime_error("cannot initialize encryption");
-        } else if (crypto_secretstream_xchacha20poly1305_init_pull(state.get(), nonce, key->data()) != 0) {
+        } else if (crypto_secretstream_xchacha20poly1305_init_pull(state.get(), nonce, key->data()) !=
+                   0) {
             invalid();
         }
     }
@@ -138,7 +138,8 @@ class Writer : private Stream {
 
     View seal(Byte tag) {
         if (crypto_secretstream_xchacha20poly1305_push(state.get(), cipher.data(), nullptr,
-                plain.data(), used, header.data(), header.size(), tag) != 0)
+                                                       plain.data(), used, header.data(), header.size(),
+                                                       tag) != 0)
             throw std::runtime_error("archive encryption failed");
         auto sealed = View(cipher).first(used + overhead);
         used = 0;
@@ -151,8 +152,7 @@ public:
     View prefix() const { return header; }
 
     void write(View data, auto emit) {
-        // Hold the last record until we know whether it needs the final tag,
-        // even when the archive ends exactly on a record boundary.
+        // A full record can still be the last one and need TAG_FINAL.
         while (!data.empty()) {
             if (used == record_size) emit(seal(crypto_secretstream_xchacha20poly1305_TAG_MESSAGE));
             auto n = std::min(record_size - used, data.size());
@@ -173,11 +173,14 @@ class Reader : private Stream {
         auto n = std::min<std::uint64_t>(left, record_size);
         if (!n || !file.read(reinterpret_cast<char*>(cipher.data()), n + overhead)) invalid();
         Byte tag;
-        if (crypto_secretstream_xchacha20poly1305_pull(state.get(), plain.data(), nullptr,
-                &tag, cipher.data(), n + overhead, header.data(), header.size()) != 0) invalid();
+        if (crypto_secretstream_xchacha20poly1305_pull(state.get(), plain.data(), nullptr, &tag,
+                                                       cipher.data(), n + overhead, header.data(),
+                                                       header.size()) != 0)
+            invalid();
         left -= n;
         if (tag != (left ? crypto_secretstream_xchacha20poly1305_TAG_MESSAGE
-                         : crypto_secretstream_xchacha20poly1305_TAG_FINAL)) invalid();
+                         : crypto_secretstream_xchacha20poly1305_TAG_FINAL))
+            invalid();
         ready = View(plain).first(n);
     }
 
@@ -190,7 +193,8 @@ public:
         if (tail && tail <= overhead) invalid();
         auto records = body / cipher.size() + (tail != 0);
         left = body - records * overhead;
-        if (!file.read(reinterpret_cast<char*>(header.data() + magic.size()), header.size() - magic.size()))
+        if (!file.read(reinterpret_cast<char*>(header.data() + magic.size()),
+                       header.size() - magic.size()))
             invalid();
         initialize(source, false);
     }

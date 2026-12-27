@@ -51,10 +51,10 @@ Bytes layout(View src, unsigned size, bool planes, bool restoring) {
         if (out.empty()) return {};
     }
     View text = restoring ? src : View(out);
-    auto key = [&](unsigned i) {
-        return 256 * (width(text[i]) - min_width) + (i ? text[i - 1] : 0);
+    auto key = [&](unsigned i) { return 256 * (width(text[i]) - min_width) + (i ? text[i - 1] : 0); };
+    struct Group {
+        unsigned count = 0, offset = 0, index = 0;
     };
-    struct Group { unsigned count = 0, offset = 0, index = 0; };
     std::array<Group, (max_width - min_width + 1) * 256> groups{};
     unsigned head = 0, total = 0;
     while (total < size) {
@@ -130,10 +130,8 @@ Match find_copy(View src) {
         };
         while (budget && begin >= distance + 4 && end - begin < distance && equal(begin - 4))
             begin -= 4;
-        while (budget && end + 4 <= n && end - begin < distance && equal(end))
-            end += 4;
-        if (end - begin >= minimum && end - begin > best.length)
-            best = {begin, distance, end - begin};
+        while (budget && end + 4 <= n && end - begin < distance && equal(end)) end += 4;
+        if (end - begin >= minimum && end - begin > best.length) best = {begin, distance, end - begin};
         i = end - 4;
     }
     return best;
@@ -146,10 +144,7 @@ Bytes remove_copy(View src, Match m) {
     kept.insert(kept.end(), src.begin(), src.begin() + m.start);
     kept.insert(kept.end(), src.begin() + m.start + m.length, src.end());
     auto b = fast::pack(std::move(kept));
-    for (unsigned v : {m.start, m.distance, m.length}) {
-        ans::put16(b.data, v);
-        b.data.push_back(Byte(v >> 16));
-    }
+    for (unsigned value : {m.start, m.distance, m.length}) ans::put24(b.data, value);
     b.data.push_back(b.mode);
     return std::move(b.data);
 }
@@ -157,13 +152,12 @@ Bytes remove_copy(View src, Match m) {
 Bytes restore(Bytes data, unsigned size) {
     require(data.size() >= 10 && size <= sorted::block_size);
     ans::Reader fields{View(data).last(10)};
-    auto read = [&] {
-        unsigned v = fields.word();
-        return v | (unsigned(fields.byte()) << 16);
-    };
-    unsigned start = read(), distance = read(), length = read();
+    unsigned start = fields.read24();
+    unsigned distance = fields.read24();
+    unsigned length = fields.read24();
     Byte mode = fields.byte();
-    require(length && length <= distance && distance <= start && start <= size && length <= size - start);
+    require(length && length <= distance && distance <= start && start <= size &&
+            length <= size - start);
     data.resize(data.size() - 10);
     require(mode == raw ? data.size() == size - length : data.size() < size - length);
     auto out = fast::unpack({mode, std::move(data)}, size - length);
@@ -185,7 +179,8 @@ void measure(const char* path) {
     std::uint64_t copy_bytes = 44, copied = 0, copies = 0;
     while (left) {
         Bytes raw(std::min(block, left));
-        if (!in.read(reinterpret_cast<char*>(raw.data()), raw.size())) throw std::runtime_error("short read");
+        if (!in.read(reinterpret_cast<char*>(raw.data()), raw.size()))
+            throw std::runtime_error("short read");
         left -= raw.size();
         auto baseline = fast::pack(raw);
         auto cost = baseline.data.size();
@@ -226,7 +221,8 @@ void measure(const char* path) {
 
 int main(int argc, char** argv) try {
     if (argc < 2) throw std::runtime_error("usage: fast_variants file...");
-    std::cout << "file,input_bytes,blocks,digit_blocks,fast_bytes,pairs_bytes,planes_bytes,copies,copied_bytes,copy_bytes\n";
+    std::cout << "file,input_bytes,blocks,digit_blocks,fast_bytes,pairs_bytes,planes_bytes,copies,"
+                 "copied_bytes,copy_bytes\n";
     for (int i = 1; i < argc; ++i) measure(argv[i]);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

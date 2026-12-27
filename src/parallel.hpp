@@ -26,8 +26,7 @@ inline void run(unsigned workers, Work work) {
     for (unsigned i = 1; i < workers; ++i) jobs[i - 1].get();
 }
 
-// Round-robin assignment keeps the model and stream layout independent
-// of the CPU budget. Each job owns its output slot.
+// Partition by stream index so the CPU budget cannot change the encoded layout.
 template<class Work>
 inline void for_each(unsigned count, unsigned budget, Work work) {
     if (!count) return;

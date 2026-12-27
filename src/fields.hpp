@@ -6,15 +6,20 @@
 namespace shove::fields {
 
 using ans::require;
+using columns::width;
 
-constexpr Byte text = 7, rows = 8, planes = 9, decimal = 10, absolute = 22, dictionary = 23, values = 24;
+constexpr Byte text = 7, rows = 8, planes = 9, decimal = 10;
+constexpr Byte absolute = 22, dictionary = 23, values = 24;
 constexpr Byte fine = 128, striped = 64;
 constexpr unsigned stripe_threshold = 512u << 10;
 constexpr unsigned fine_threshold = 4u << 20;
-inline bool is_decimal(Byte mode) { return mode >= decimal && mode < decimal + max_stride; }
+inline bool is_decimal(Byte mode) {
+    return mode >= decimal && mode < decimal + max_stride;
+}
 
-inline unsigned width(Byte b) {
-    return b >= 14 && b <= 31 ? b - 13 : 0;
+inline bool is_field(Byte mode) {
+    return (mode >= text && mode <= planes) || is_decimal(mode) || mode == absolute ||
+           mode == dictionary || mode == values;
 }
 
 // No byte can carry into its neighbour after the high bits are cleared.
@@ -26,160 +31,183 @@ inline bool has_range(const Byte* p, unsigned lo, unsigned hi) {
     return low & ~high & ~x & (128 * sorted::ones);
 }
 
+struct Group {
+    unsigned count = 0, pos = 0;
+    Byte last[9]{};
+};
+
+// Group equal-width numbers by column in tables, or by the preceding byte in free text.
+template<bool by_column>
+struct Groups {
+    static constexpr unsigned slots = by_column ? 64 : 256;
+    std::array<Group, 18 * slots> groups{};
+    unsigned column = 0;
+
+    Group& next(View shape, unsigned pos, unsigned digits) {
+        unsigned slot = pos ? shape[pos - 1] : 0;
+        if constexpr (by_column) slot = column++ % slots;
+        return groups[slots * (digits - 1) + slot];
+    }
+
+    void literal(View shape, unsigned pos) {
+        if constexpr (!by_column) return;
+        if (shape[pos] == '\n') column = 0;
+        if (digit(shape[pos]) && (!pos || !digit(shape[pos - 1]))) ++column;
+    }
+
+    // Width markers determine the end of the text without a separate length.
+    unsigned read_shape(View shape, unsigned size) {
+        unsigned head = 0, total = 0;
+        while (total < size) {
+            if (!by_column && head + 8 <= shape.size() && total + 8 <= size &&
+                !has_range(&shape[head], 14, 31)) {
+                head += 8;
+                total += 8;
+                continue;
+            }
+            require(head < shape.size());
+            auto digits = width(shape[head]);
+            if (digits)
+                ++next(shape, head, digits).count;
+            else
+                literal(shape, head);
+            total += digits ? digits : 1;
+            ++head;
+        }
+        require(total == size);
+        return head;
+    }
+
+    unsigned write_shape(View input, Bytes& shape) {
+        unsigned head = 0;
+        for (unsigned i = 0; i < input.size();) {
+            if (!by_column && i + 8 <= input.size() && !has_range(&input[i], '0', '9') &&
+                !has_range(&input[i], 14, 31)) {
+                std::memcpy(&shape[head], &input[i], 8);
+                i += 8;
+                head += 8;
+                continue;
+            }
+            Byte b = input[i];
+            if (width(b)) return 0;
+            if (!digit(b)) {
+                if (b == '\n') column = 0;
+                shape[head++] = b;
+                ++i;
+                continue;
+            }
+
+            unsigned start = i;
+            while (i < input.size() && digit(input[i])) ++i;
+            auto digits = i - start;
+            if (digits <= 18 && (by_column || digits > 1)) {
+                ++next(shape, head, digits).count;
+                shape[head++] = Byte(columns::marker + digits);
+            } else {
+                std::memcpy(&shape[head], &input[start], digits);
+                head += digits;
+                ++column;
+            }
+        }
+        return head;
+    }
+
+    unsigned set_offsets(unsigned head, unsigned limit, bool& singles) {
+        unsigned end = head;
+        for (unsigned k = 0; k < groups.size(); ++k) {
+            groups[k].pos = end;
+            end += groups[k].count * (1 + k / (slots * 2));
+        }
+        // Only single digits can expand the text. Keep them literal if the
+        // extra column would exceed the available BWT space.
+        if (by_column && end > limit) {
+            unsigned skip = groups[slots].pos - head;
+            for (unsigned k = slots; k < groups.size(); ++k) groups[k].pos -= skip;
+            end -= skip;
+            singles = false;
+        }
+        column = 0;
+        return end;
+    }
+};
+
 template<Byte mode, bool inverse>
 inline Bytes rearrange(View input, unsigned size, unsigned limit) {
     require(size && size <= sorted::block_size);
     if (!inverse) require(input.size() == size);
     constexpr bool predict = mode == rows || mode == planes;
     constexpr bool planar = mode == text || mode == planes;
-    constexpr bool columns = predict || mode == absolute;
-    constexpr unsigned slots = columns ? 64 : 256;
+    constexpr bool by_column = predict || mode == absolute;
+    Groups<by_column> groups;
     Bytes out(inverse ? 0 : size);
-    View shape = inverse ? input : View(out);
-    struct Group {
-        unsigned count = 0, pos = 0;
-        Byte last[9]{};
-    };
-    std::array<Group, 18 * slots> groups{};
-    unsigned col = 0;
-    auto group = [&](unsigned i, unsigned n) -> Group& {
-        auto slot = columns ? col++ % slots : i ? shape[i - 1] : 0;
-        return groups[slots * (n - 1) + slot];
-    };
-    auto literal = [&](unsigned i) {
-        if (!columns) return;
-        if (shape[i] == '\n') col = 0;
-        if (digit(shape[i]) && (!i || !digit(shape[i - 1]))) ++col;
-    };
-
-    unsigned head = 0;
-    if (inverse) {
-        // Widths alone tell the decoder where the text ends and each column starts.
-        unsigned total = 0;
-        while (total < size) {
-            if (!columns && head + 8 <= shape.size() && total + 8 <= size && !has_range(&shape[head], 14, 31)) {
-                head += 8;
-                total += 8;
-                continue;
-            }
-            require(head < shape.size());
-            auto n = width(shape[head]);
-            if (n) ++group(head, n).count;
-            else literal(head);
-            total += n ? n : 1;
-            ++head;
-        }
-        require(total == size);
-    } else {
-        // Count each group while emitting width markers. Literal runs of
-        // more than 18 digits still occupy a column.
-        for (unsigned i = 0; i < size;) {
-            if (!columns && i + 8 <= size && !has_range(&input[i], '0', '9')
-                && !has_range(&input[i], 14, 31)) {
-                std::memcpy(&out[head], &input[i], 8);
-                i += 8;
-                head += 8;
-                continue;
-            }
-            Byte b = input[i];
-            if (width(b)) return {};
-            if (!digit(b)) {
-                if (b == '\n') col = 0;
-                out[head++] = b;
-                ++i;
-                continue;
-            }
-            unsigned start = i;
-            do { ++i; } while (i < size && digit(input[i]));
-            auto n = i - start;
-            if (n <= 18 && (columns || n > 1)) {
-                ++group(head, n).count;
-                out[head++] = Byte(13 + n);
-            } else {
-                std::memcpy(&out[head], &input[start], n);
-                head += n;
-                ++col;
-            }
-        }
-    }
-    unsigned end = head;
-    for (unsigned k = 0; k < groups.size(); ++k) {
-        groups[k].pos = end;
-        end += groups[k].count * (1 + k / (slots * 2));
-    }
+    unsigned head = inverse ? groups.read_shape(input, size) : groups.write_shape(input, out);
+    if (!head) return {};
     bool singles = true;
-    if (inverse) require(end == input.size());
-    else {
-        // Only a one-digit field can expand the text. Leave all such
-        // digits literal if their extra column would exceed the BWT limit.
-        if (columns && end > limit) {
-            unsigned skip = groups[slots].pos - head;
-            for (unsigned k = slots; k < groups.size(); ++k) groups[k].pos -= skip;
-            end -= skip;
-            singles = false;
-        }
-        if (end == head) return {};
-    }
-    out.resize(inverse ? size : end);
-    if (!inverse) shape = View(out).first(head);
+    unsigned end = groups.set_offsets(head, inverse ? UINT32_MAX : limit, singles);
+    if (inverse)
+        require(end == input.size());
+    else if (end == head)
+        return {};
 
-    col = 0;
+    out.resize(inverse ? size : end);
+    View shape = inverse ? input.first(head) : View(out).first(head);
     unsigned pos = 0;
     for (unsigned i = 0; i < head; ++i) {
-        if (!columns && i + 8 <= head && !has_range(&shape[i], 14, 31)) {
+        if (!by_column && i + 8 <= head && !has_range(&shape[i], 14, 31)) {
             if (inverse) std::memcpy(&out[pos], &shape[i], 8);
             pos += 8;
             i += 7;
             continue;
         }
-        auto n = width(shape[i]);
-        if (!n) {
-            literal(i);
+        auto digits = width(shape[i]);
+        if (!digits) {
+            groups.literal(shape, i);
             if (inverse) out[pos] = shape[i];
             ++pos;
             continue;
         }
-        auto& g = group(i, n);
-        if (!inverse && !singles && n == 1) {
+        auto& group = groups.next(shape, i, digits);
+        if (!inverse && !singles && digits == 1) {
             out[i] = input[pos++];
             continue;
         }
-        unsigned pairs = (n + 1) / 2;
+        unsigned pairs = (digits + 1) / 2;
         for (unsigned j = 0; j < pairs; ++j) {
-            auto k = g.pos + (planar ? j * g.count : j);
-            bool single = !j && (n & 1);
+            auto offset = group.pos + (planar ? j * group.count : j);
+            bool single = !j && (digits & 1);
             unsigned radix = single ? 10 : 100;
             if (inverse) {
-                unsigned v = unsigned(input[k]) - 128;
-                require(v < radix);
+                unsigned value = unsigned(input[offset]) - 128;
+                require(value < radix);
                 if (predict) {
-                    v += g.last[j];
-                    if (v >= radix) v -= radix;
-                    g.last[j] = Byte(v);
+                    value += group.last[j];
+                    if (value >= radix) value -= radix;
+                    group.last[j] = Byte(value);
                 }
-                if (!single) out[pos++] = Byte('0' + v / 10);
-                out[pos++] = Byte('0' + v % 10);
+                if (!single) out[pos++] = Byte('0' + value / 10);
+                out[pos++] = Byte('0' + value % 10);
             } else {
-                unsigned v = input[pos++] - '0';
-                if (!single) v = v * 10 + input[pos++] - '0';
+                unsigned value = input[pos++] - '0';
+                if (!single) value = value * 10 + input[pos++] - '0';
                 if (predict) {
-                    unsigned prev = std::exchange(g.last[j], Byte(v));
-                    v = v + (v < prev ? radix : 0) - prev;
+                    unsigned previous = std::exchange(group.last[j], Byte(value));
+                    value = value + (value < previous ? radix : 0) - previous;
                 }
-                out[k] = Byte(128 + v);
+                out[offset] = Byte(128 + value);
             }
         }
-        g.pos += planar ? 1 : pairs;
+        group.pos += planar ? 1 : pairs;
     }
     return out;
 }
 
-// Keep mode and direction tests outside both passes over the byte stream.
 template<bool inverse>
 inline Bytes layout(View input, unsigned size, Byte mode, unsigned limit = sorted::block_size) {
     if (mode == values) {
-        if constexpr (inverse) return columns::decode(input, size);
-        else return columns::encode(input);
+        if constexpr (inverse)
+            return columns::decode(input, size);
+        else
+            return columns::encode(input);
     }
     if (mode == dictionary) {
         if constexpr (inverse) return records::decode(input, size);
@@ -210,12 +238,11 @@ inline Byte choose(View data, unsigned budget = 1) {
         auto stride = candidate - decimals + 1;
         auto plain = sorted::encode(sample).size();
         filter_decimals(sample, stride, false);
-        auto tmp = layout<false>(sample, sample.size(), decimal);
-        if (tmp.empty()) return raw;
-        auto cost = sorted::encode(tmp).size() + 3;
+        auto transformed = layout<false>(sample, sample.size(), decimal);
+        if (transformed.empty()) return raw;
+        auto cost = sorted::encode(transformed).size() + 3;
         return cost < plain && cost < sorted::encode(sample).size() ? decimal + stride - 1 : raw;
     }
-    // The choice depends only on sizes and the fixed order below.
     auto limit = std::uint64_t(sorted::block_size) * sample.size() / data.size();
     Byte modes[7]{raw};
     unsigned count = 1;
@@ -225,7 +252,8 @@ inline Byte choose(View data, unsigned budget = 1) {
         modes[count++] = planes;
         modes[count++] = absolute;
     }
-    if (data.size() >= (1u << 20) && digits >= sample.size() / 3 && lines >= 64) modes[count++] = values;
+    if (data.size() >= (1u << 20) && digits >= sample.size() / 3 && lines >= 64)
+        modes[count++] = values;
     if (sep) modes[count++] = dictionary;
 
     unsigned costs[std::size(modes)]{};
@@ -237,9 +265,10 @@ inline Byte choose(View data, unsigned budget = 1) {
             if (digits <= sample.size() / 8) costs[i] += costs[i] / 160;
             return;
         }
-        auto tmp = m == dictionary ? records::encode(sample, sep) : layout<false>(sample, sample.size(), m, limit);
-        if (tmp.empty() || (m == dictionary && tmp.size() * 2 >= sample.size())) return;
-        costs[i] = sorted::encode(tmp).size() + 3;
+        auto transformed = m == dictionary ? records::encode(sample, sep)
+                                           : layout<false>(sample, sample.size(), m, limit);
+        if (transformed.empty() || (m == dictionary && transformed.size() * 2 >= sample.size())) return;
+        costs[i] = sorted::encode(transformed).size() + 3;
     });
     // The structured transforms must beat the best simpler layout by 4%.
     Byte mode = raw;
@@ -279,11 +308,11 @@ inline Block pack(Bytes data, unsigned budget = 1) {
             auto size = data.size();
             Bytes{}.swap(data);
             bool large = adjusted.size() >= stripe_threshold;
-            auto encoded = large ? sorted::encode<sorted::Striped>(adjusted, budget, fast::prefer_reverse(adjusted))
+            auto encoded = large ? sorted::encode<sorted::Striped>(adjusted, budget,
+                                                                   fast::prefer_reverse(adjusted))
                                  : sorted::encode(adjusted);
             if (encoded.size() + 3 < size) {
-                ans::put16(encoded, adjusted.size());
-                encoded.push_back(Byte(adjusted.size() >> 16));
+                ans::put24(encoded, adjusted.size());
                 return {Byte(mode | (large ? striped : 0)), std::move(encoded)};
             }
             data = layout<true>(adjusted, size, mode);
@@ -296,34 +325,40 @@ inline Block pack(Bytes data, unsigned budget = 1) {
     return block;
 }
 
-inline Bytes unpack(Block b, unsigned size, unsigned workers) {
-    bool large = b.mode & fine;
-    bool split = b.mode & striped;
-    require(!large || !split);
-    b.mode &= ~(fine | striped);
-    if ((b.mode < text || b.mode >= decimal + max_stride) && b.mode != absolute && b.mode != dictionary && b.mode != values) {
+inline Bytes unpack(Block block, unsigned size, unsigned workers) {
+    bool legacy = block.mode & fine;
+    bool split = block.mode & striped;
+    require(!legacy || !split);
+    block.mode &= ~(fine | striped);
+    if (!is_field(block.mode)) {
         if (split) {
-            require((b.mode == fast::runs || b.mode == fast::samples) && size >= stripe_threshold);
-            return fast::unpack<sorted::Striped>(std::move(b), size, workers);
+            require((block.mode == fast::runs || block.mode == fast::samples) &&
+                    size >= stripe_threshold);
+            return fast::unpack<sorted::Striped>(std::move(block), size, workers);
         }
-        if (!large) return fast::unpack(std::move(b), size, workers);
-        require(b.mode == fast::runs && size >= fine_threshold);
-        return fast::unpack<sorted::FineHistory>(std::move(b), size, workers);
+        if (!legacy) return fast::unpack(std::move(block), size, workers);
+        require(block.mode == fast::runs && size >= fine_threshold);
+        return fast::unpack<sorted::FineHistory>(std::move(block), size, workers);
     }
-    require(b.data.size() >= 3);
-    ans::Reader in{View(b.data).last(3)};
-    unsigned n = in.word();
-    n |= unsigned(in.byte()) << 16;
-    require(n <= size + (size + 1) / 2);
-    require(!large || (n >= fine_threshold && b.mode != dictionary && b.mode != values));
-    if (b.mode == dictionary || b.mode == values) require(n < size && split == (n >= stripe_threshold));
-    auto stream = View(b.data).first(b.data.size() - 3);
-    require(!split || n >= stripe_threshold);
-    auto adjusted = split ? sorted::decode<sorted::Striped>(stream, n, workers)
-                  : large ? sorted::decode<sorted::FineHistory>(stream, n, workers)
-                          : sorted::decode<FieldHistory>(stream, n, workers);
-    auto out = layout<true>(adjusted, size, b.mode);
-    if (is_decimal(b.mode)) filter_decimals(out, b.mode - decimal + 1, true);
+    require(block.data.size() >= 3);
+    ans::Reader in{View(block.data).last(3)};
+    auto transformed_size = in.read24();
+    require(transformed_size <= size + (size + 1) / 2);
+    bool structured = block.mode == dictionary || block.mode == values;
+    if (legacy) require(!structured && transformed_size >= fine_threshold);
+    if (split) require(transformed_size >= stripe_threshold);
+    if (structured) require(transformed_size < size && split == (transformed_size >= stripe_threshold));
+
+    auto stream = View(block.data).first(block.data.size() - 3);
+    Bytes adjusted;
+    if (split)
+        adjusted = sorted::decode<sorted::Striped>(stream, transformed_size, workers);
+    else if (legacy)
+        adjusted = sorted::decode<sorted::FineHistory>(stream, transformed_size, workers);
+    else
+        adjusted = sorted::decode<FieldHistory>(stream, transformed_size, workers);
+    auto out = layout<true>(adjusted, size, block.mode);
+    if (is_decimal(block.mode)) filter_decimals(out, block.mode - decimal + 1, true);
     return out;
 }
 

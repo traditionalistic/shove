@@ -1,21 +1,25 @@
 #include "experimental.hpp"
 
 #include <random>
+#include <source_location>
 #include <string>
 
 using namespace shove;
 
-void check(bool ok) {
-    if (!ok) throw std::runtime_error("codec round trip failed");
+void check(bool ok, std::source_location where = std::source_location::current()) {
+    if (!ok) {
+        auto location = std::string(where.file_name()) + ":" + std::to_string(where.line());
+        throw std::runtime_error(location + " check failed in " + where.function_name());
+    }
 }
 
-void rejects(auto test) {
+void rejects(auto test, std::source_location where = std::source_location::current()) {
     try {
         test();
     } catch (const std::runtime_error&) {
         return;
     }
-    check(false);
+    check(false, where);
 }
 
 void check_noise() {
@@ -88,7 +92,7 @@ void check_runs() {
     }
 }
 
-void check_streams() {
+void check_entropy_headers() {
     ans::Frequencies<false> put;
     for (unsigned i = 0; i < ans::scale; ++i) check(put(i % 19, i) == i);
     put.coder.finish();
@@ -98,11 +102,22 @@ void check_streams() {
     rejects([] { ans::Frequencies<false>{}(0, ans::scale); });
     rejects([] { ans::Frequencies<true> truncated(Bytes{1, 2, 3}); });
 
-    // Every compact length bin and every bypass width, including 65535.
+    Bytes packed;
+    for (unsigned value : {0, 1, 255, 256, 65535, 65536, 0xffffff}) ans::put24(packed, value);
+    ans::Reader reader{packed};
+    for (unsigned value : {0, 1, 255, 256, 65535, 65536, 0xffffff}) check(reader.read24() == value);
+    check(reader.data.empty());
+    for (unsigned length = 0; length < 3; ++length) {
+        rejects([&] { ans::Reader{View(packed).first(length)}.read24(); });
+    }
+}
+
+void check_streams() {
     ans::Streams parts{65536, 3};
     std::vector<std::int32_t> storage(2 * parts.size);
     Bytes encoded;
-    parts.encode(encoded, {2, 1}, 2,
+    parts.encode(
+        encoded, {2, 1}, 2,
         [&](unsigned i) { return std::span(storage).subspan(2 * parts.begin(i), 2 * parts.length(i)); },
         [&](unsigned i, ans::Encoder& encoder, Bytes&) {
             for (unsigned j = parts.begin(i); j < parts.begin(i + 1); ++j) {
@@ -120,10 +135,10 @@ void check_streams() {
         decoder.finish();
     });
     rejects([] { ans::DecodeTable({1, 0}, [](unsigned) { return 35u; }); });
+}
 
-    std::mt19937 rng(101);
-    // A long constant region, cuts through runs, a short final chain
-    // and more entropy streams than available workers.
+void check_striped_runs(std::mt19937& rng) {
+    // Split runs across slices with more streams than available workers.
     using Model = sorted::Striped;
     Bytes data(17 * sorted::interval + 1, 'a');
     for (unsigned i = data.size() / 2; i < data.size(); ++i) data[i] = Byte(rng());
@@ -149,8 +164,9 @@ void check_streams() {
     rejects([&] { sorted::decode<Model>(bad, data.size(), 3); });
     stream.pop_back();
     rejects([&] { sorted::decode<Model>(stream, data.size(), 3); });
+}
 
-    // Preserve channel parity, incomplete pairs, and the odd trailing byte.
+void check_striped_samples(std::mt19937& rng) {
     for (unsigned mode = 0; mode < 3; ++mode) {
         Bytes input;
         for (unsigned i = 0; i < 32769 + mode; ++i) {
@@ -185,9 +201,8 @@ void check_halfband() {
             }
             halfband::Predictor predict(samples, stride);
             unsigned count = 0;
-            predict.for_each([&](unsigned i, int value) {
-                check(i == count++ && value == predict(i));
-            });
+            predict.for_each(
+                [&](unsigned i, int value) { check(i == count++ && value == predict(i)); });
             check(count == 2 * n);
         }
     }
@@ -262,8 +277,10 @@ void check_fields() {
         check(fields::layout<true>(small, row.size(), mode) == row);
         check(fields::layout<true>(large, row.size(), mode) == row);
     }
+}
 
-    // The old unflagged format used a different rank model on large fields.
+void check_legacy_fields() {
+    // Unflagged SHX1 fields used a different rank model above 4 MiB.
     Bytes table;
     for (unsigned i = 0; i < (1u << 19); ++i) {
         table.insert(table.end(), {'A', Byte('0' + i % 10), ',', '1', '2', ',', '3', '4', '\n'});
@@ -271,21 +288,19 @@ void check_fields() {
     auto adjusted = fields::layout<false>(table, table.size(), fields::rows);
     check(adjusted.size() >= fields::fine_threshold);
     auto old = sorted::encode<fields::FieldHistory>(adjusted);
-    ans::put16(old, adjusted.size());
-    old.push_back(Byte(adjusted.size() >> 16));
+    ans::put24(old, adjusted.size());
     check(fields::unpack({fields::rows, std::move(old)}, table.size(), 2) == table);
 
-    // The width markers for two single digits bring a smaller source up
-    // to the exact threshold for the new model.
+    // Two width markers bring the transformed block exactly to the threshold.
     Bytes smaller(fields::fine_threshold - 2, ' ');
     smaller.front() = '1';
     smaller.back() = '2';
     auto columns = fields::layout<false>(smaller, smaller.size(), fields::absolute);
     check(columns.size() == fields::fine_threshold);
     auto fine = sorted::encode<sorted::FineHistory>(columns);
-    ans::put16(fine, columns.size());
-    fine.push_back(Byte(columns.size() >> 16));
-    check(fields::unpack({fields::fine | fields::absolute, std::move(fine)}, smaller.size(), 2) == smaller);
+    ans::put24(fine, columns.size());
+    check(fields::unpack({fields::fine | fields::absolute, std::move(fine)}, smaller.size(), 2) ==
+          smaller);
 }
 
 void check_records() {
@@ -460,12 +475,15 @@ void check_repeats() {
     auto verify = [&](std::size_t end) {
         check(verified < end && end <= streamed.size());
         for (; verified < end; ++verified)
-            check(streamed[verified] == (verified + 1 == streamed.size() ? '!' : literal[verified % 3]));
+            check(streamed[verified] ==
+                  (verified + 1 == streamed.size() ? '!' : literal[verified % 3]));
     };
     repeats::restore_to(Bytes{'a', 'b', 'c', '!'}, long_copy, streamed, verify);
     check(verified && verified < streamed.size());
     verify(streamed.size());
+}
 
+void check_edited_copies() {
     std::mt19937 rng(31);
     Bytes source(1 << 19);
     for (auto& b : source) b = Byte(rng());
@@ -482,8 +500,7 @@ void check_repeats() {
         check(repeats::restore(literals, commands, edited.size()) == edited);
     }
 
-    // A long insertion breaks the prefix shortcut. The full index must
-    // reconstruct both spans, without keeping any speculative commands.
+    // An insertion forces the full index to replace speculative commands.
     Bytes interrupted = source;
     auto middle = source.begin() + source.size() / 2;
     interrupted.insert(interrupted.end(), source.begin(), middle);
@@ -494,27 +511,16 @@ void check_repeats() {
     check(prefix == source.size() && literals.size() <= source.size() + 8192);
     check(repeats::restore(literals, commands, interrupted.size()) == interrupted);
 
-    // One raw part and one compressed part must land at different offsets.
     Bytes mixed(sorted::block_size + 1);
-    std::generate_n(mixed.begin(), experimental::Parts{unsigned(mixed.size())}.step, [&] { return Byte(rng()); });
-    for (unsigned i = experimental::Parts{unsigned(mixed.size())}.step; i < mixed.size(); ++i)
-        mixed[i] = Byte(rng() % 3);
+    auto step = experimental::Parts{unsigned(mixed.size())}.step;
+    std::generate_n(mixed.begin(), step, [&] { return Byte(rng()); });
+    for (unsigned i = step; i < mixed.size(); ++i) mixed[i] = Byte(rng() % 3);
     auto block = experimental::pack(mixed, {2});
     check(block.mode == experimental::frame);
     check(experimental::unpack(std::move(block), mixed.size(), {2}) == mixed);
 }
 
-int main() {
-    check_noise();
-    check_copies();
-    check_runs();
-    check_streams();
-    check_halfband();
-    check_fields();
-    check_records();
-    check_columns();
-    check_repeats();
-    check_lanes();
+void check_residuals() {
     // All widths, including zero, the maximum residual and almost empty tables.
     ans::Encoder encoder(128, 3 * 65536);
     for (unsigned i = 0; i < 65536; ++i) {
@@ -532,8 +538,9 @@ int main() {
         check(decoder.get(1) == (i < 65500 ? 0 : i));
     }
     decoder.finish();
+}
 
-    std::mt19937 random(77);
+void check_transforms(std::mt19937& random) {
     Bytes data(75001);
     for (auto& b : data) b = Byte(random());
     for (unsigned filter : {0, 1, 2, 13, 512, 514, 728, 1024}) {
@@ -543,17 +550,24 @@ int main() {
         check(transformed == data);
     }
 
-    // Fill every slot, then find each rank, including zero and word boundaries.
+    for (unsigned n : {1, 17, 16383, 16384, 65537, 75001}) {
+        auto values = View(data).first(n);
+        auto restored = numeric::decode(numeric::encode(values), n);
+        check(std::equal(restored.begin(), restored.end(), values.begin(), values.end()));
+    }
+}
+
+void check_sort_boundaries(std::mt19937& random) {
     sorted::Queue queue{};
     for (unsigned i = 0; i < 256; ++i) check(sorted::push_front(queue, i, Byte(255 - i)) == i);
     for (unsigned i = 0; i < 256; ++i) check(sorted::push_front(queue, 256, Byte(i)) == i);
 
-    // Exercise length extensions, an odd middle row and two full groups plus a tail.
     for (unsigned n : {1, 2, 255, 256, 65535, 65536, 65537, 131070, 131071, 41 * 65536 + 1}) {
         Bytes block(n);
         for (int pattern = 0; pattern < 3; ++pattern) {
-            if (pattern)
+            if (pattern) {
                 for (auto& b : block) b = Byte(pattern == 1 ? random() % 7 : random());
+            }
             check(sorted::decode(sorted::encode(block), n, 2) == block);
             auto packed = sorted::encode<sorted::FineHistory>(block);
             check(sorted::decode<sorted::FineHistory>(packed, n, 2) == block);
@@ -561,11 +575,27 @@ int main() {
             rejects([&] { sorted::decode<sorted::FineHistory>(packed, n); });
         }
     }
+}
 
-    // Include odd tails and wraparound in the signed 16-bit residual.
-    for (unsigned n : {1, 17, 16383, 16384, 65537, 75001}) {
-        auto values = View(data).first(n);
-        auto restored = numeric::decode(numeric::encode(values), n);
-        check(std::equal(restored.begin(), restored.end(), values.begin(), values.end()));
-    }
+int main() {
+    check_noise();
+    check_copies();
+    check_runs();
+    check_entropy_headers();
+    check_streams();
+    check_residuals();
+    std::mt19937 stripes(101);
+    check_striped_runs(stripes);
+    check_striped_samples(stripes);
+    check_halfband();
+    check_fields();
+    check_legacy_fields();
+    check_records();
+    check_columns();
+    check_repeats();
+    check_edited_copies();
+    check_lanes();
+    std::mt19937 transforms(77);
+    check_transforms(transforms);
+    check_sort_boundaries(transforms);
 }

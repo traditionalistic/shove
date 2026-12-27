@@ -21,19 +21,31 @@ inline void put16(Bytes& out, unsigned x) {
     out.push_back(Byte(x >> 8));
 }
 
+inline void put24(Bytes& out, unsigned value) {
+    put16(out, value);
+    out.push_back(Byte(value >> 16));
+}
+
 struct Reader {
     View data;
+
     Byte byte() {
         require(!data.empty());
         auto x = data.front();
         data = data.subspan(1);
         return x;
     }
+
     unsigned word() {
         require(data.size() >= 2);
         unsigned x = data[0] | (data[1] << 8);
         data = data.subspan(2);
         return x;
+    }
+
+    unsigned read24() {
+        auto low = word();
+        return low | (unsigned(byte()) << 16);
     }
 };
 
@@ -42,9 +54,8 @@ struct Reader {
 constexpr unsigned precision = 11, scale = 1 << precision;
 constexpr unsigned lower = 1 << 16, lanes = 4, alphabet = 112;
 
-// The last rows of a striped BWT model describe lengths minus one. Keep
-// 0..7 exact, then use two bins per power of two. Rare lengths otherwise
-// spend a disproportionate share of the 2048 frequency slots.
+// For striped BWT lengths minus one, keep 0..7 exact and use two bins
+// per power of two after that. This reserves more slots for short runs.
 struct Layout {
     unsigned contexts;
     unsigned first_length = UINT32_MAX;
@@ -72,17 +83,16 @@ class Encoder {
     std::size_t count = 0;
 
 public:
-    // The sort workspace can be partitioned among independent streams.
-    Encoder(unsigned contexts, std::span<std::int32_t> storage)
-        : hist(contexts), tokens(storage) {}
+    Encoder(unsigned contexts, std::span<std::int32_t> storage) : hist(contexts), tokens(storage) {}
 
     Encoder(unsigned contexts, std::size_t n)
-        : hist(contexts), owned(std::make_unique_for_overwrite<std::int32_t[]>(n)), tokens(owned.get(), n) {}
+        : hist(contexts), owned(std::make_unique_for_overwrite<std::int32_t[]>(n)),
+          tokens(owned.get(), n) {}
 
     void merge(const Encoder& other) {
-        for (unsigned c = 0; c < hist.size(); ++c)
-            for (unsigned s = 0; s < alphabet; ++s)
-                hist[c][s].count += other.hist[c][s].count;
+        for (unsigned c = 0; c < hist.size(); ++c) {
+            for (unsigned s = 0; s < alphabet; ++s) hist[c][s].count += other.hist[c][s].count;
+        }
     }
 
     template<class Put>
@@ -105,7 +115,7 @@ public:
             // Pay for rounding from the largest bins, keeping every used symbol.
             while (sum != scale) {
                 auto peak = std::max_element(row.begin(), row.end(),
-                    [](auto a, auto b) { return a.count < b.count; });
+                                             [](auto a, auto b) { return a.count < b.count; });
                 auto rest = sum - peak->count;
                 peak->count = rest < scale ? scale - rest : 1;
                 sum = rest + peak->count;
@@ -120,7 +130,6 @@ public:
         }
     }
 
-    // Sorting finishes before the first token is emitted.
     auto workspace() { return tokens; }
 
     template<bool length = false>
@@ -234,8 +243,7 @@ struct DecodeTable {
                     freq = unsigned(f);
                 }
                 auto [prefix, bits] = layout.split(c, s);
-                for (unsigned j = 0; j < freq; ++j)
-                    table[c * scale + pos++] = {freq, j, prefix, bits};
+                for (unsigned j = 0; j < freq; ++j) table[c * scale + pos++] = {freq, j, prefix, bits};
             }
         }
     }
@@ -277,10 +285,10 @@ class Decoder {
     }
 
 public:
-    Decoder(Reader& input, unsigned contexts)
-        : in(input), owned(in, contexts), table(owned.table) { init(); }
-    Decoder(Reader& input, const DecodeTable& shared)
-        : in(input), table(shared.table) { init(); }
+    Decoder(Reader& input, unsigned contexts) : in(input), owned(in, contexts), table(owned.table) {
+        init();
+    }
+    Decoder(Reader& input, const DecodeTable& shared) : in(input), table(shared.table) { init(); }
 
     unsigned get(unsigned context) {
         auto& x = states[lane++ % lanes];

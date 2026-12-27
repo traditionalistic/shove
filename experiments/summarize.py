@@ -11,7 +11,6 @@ import sys
 
 
 def summarize(rows):
-    # Every method and trial must see the same bytes for each file.
     inputs = {}
     methods = defaultdict(lambda: defaultdict(dict))
     for row in rows:
@@ -36,9 +35,17 @@ def summarize(rows):
         def peak(key):
             return max(Decimal(r[key]) for trial in trials.values() for r in trial.values())
 
-        yield (method, len(trials), len(inputs), sum(n for n, _ in inputs.values()),
-               whole_trial("archive_bytes"), whole_trial("pack_s"), whole_trial("unpack_s"),
-               peak("pack_mib"), peak("unpack_mib"))
+        yield (
+            method,
+            len(trials),
+            len(inputs),
+            sum(n for n, _ in inputs.values()),
+            whole_trial("archive_bytes"),
+            whole_trial("pack_s"),
+            whole_trial("unpack_s"),
+            peak("pack_mib"),
+            peak("unpack_mib"),
+        )
 
 
 def main():
@@ -46,8 +53,12 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--profile", help="select a profile from a combined log")
     parser.add_argument("--max-bytes", type=int, help="include inputs up to this many bytes")
-    parser.add_argument("--include", action="append", default=[], help="select a file glob, e.g. 'silesia/*'")
-    parser.add_argument("--exclude", action="append", default=[], help="skip a file glob, e.g. 'repeat/*'")
+    parser.add_argument(
+        "--include", action="append", default=[], help="select a file glob, e.g. 'silesia/*'"
+    )
+    parser.add_argument(
+        "--exclude", action="append", default=[], help="skip a file glob, e.g. 'repeat/*'"
+    )
     args = parser.parse_args()
     groups = defaultdict(list)
     with args.log.open(encoding="utf-8", newline="") as log:
@@ -66,8 +77,20 @@ def main():
         parser.error("no matching measurements")
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("profile", "method", "trials", "files", "input_bytes", "archive_bytes",
-                     "pack_s", "unpack_s", "pack_mib", "unpack_mib"))
+    writer.writerow(
+        (
+            "profile",
+            "method",
+            "trials",
+            "files",
+            "input_bytes",
+            "archive_bytes",
+            "pack_s",
+            "unpack_s",
+            "pack_mib",
+            "unpack_mib",
+        )
+    )
     for profile, rows in groups.items():
         for result in summarize(rows):
             writer.writerow((profile, *result))

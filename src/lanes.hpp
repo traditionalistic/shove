@@ -99,9 +99,7 @@ inline Bytes encode_split(View data, unsigned skip, parallel::Budget budget = {}
     require(skip <= 2 && data.size() >= skip + 12);
     unsigned pairs = (data.size() - skip) / 12;
     Bytes even(6 * pairs);
-    for (unsigned i = 0; i < pairs; ++i)
-        std::memcpy(&even[6 * i], &data[skip + 12 * i], 6);
-    // Coding the even frames and predicting the odd ones only read "even".
+    for (unsigned i = 0; i < pairs; ++i) std::memcpy(&even[6 * i], &data[skip + 12 * i], 6);
     auto launch = budget.cpu > 1 && pairs >= 16384 ? std::launch::async : std::launch::deferred;
     auto task = std::async(launch, encode_pcm, View(even), 0u);
     Bytes packed;
@@ -160,8 +158,7 @@ inline Bytes decode_split(View data, unsigned size, parallel::Budget budget = {}
         p[1] = Byte(x >> 8);
         p[2] = Byte(x >> 16);
     };
-    // While the even stream decodes, stage signed errors in the output
-    // positions of the odd samples. No additional residual buffer is needed.
+    // Store errors in the vacant odd samples while the even stream decodes.
     bool staged = false;
     auto stage = [&] {
         if (staged) return; // The Metal callback may follow CPU staging.
@@ -180,7 +177,7 @@ inline Bytes decode_split(View data, unsigned size, parallel::Budget budget = {}
     return out;
 }
 
-// Decode G, R-G, B-G in order. The previous error predicts the next scale.
+// Process G, R-G, B-G in order. Each error predicts the next scale.
 template<class Coder>
 inline void pixels(auto& data, unsigned skip, unsigned width, Coder& coder) {
     constexpr bool encode = std::is_same_v<Coder, ans::Encoder>;
@@ -315,7 +312,8 @@ inline Layout detect(View data) {
     }
     for (unsigned i = 0; i < 3; ++i) {
         if (change[i] > size * 2 && 4 * change[(i + 2) % 3] < change[(i + 1) % 3] &&
-            halfband::likely(b.subspan(i))) return {split_pcm, i};
+            halfband::likely(b.subspan(i)))
+            return {split_pcm, i};
     }
     // Channel differences change less inside a pixel than across its boundary.
     unsigned skip = std::max_element(edge, edge + 3) - edge;
@@ -325,12 +323,14 @@ inline Layout detect(View data) {
     constexpr auto third = size / 3;
     for (unsigned i = 0; i < 3; ++i) {
         if (collisions(triples[i]) < third * third / 155 &&
-            4 * change[(i + 2) % 3] < change[(i + 1) % 3]) return {wide_pcm, i};
+            4 * change[(i + 2) % 3] < change[(i + 1) % 3])
+            return {wide_pcm, i};
     }
 
     constexpr auto half = size / 2;
     auto first = collisions(pairs[0]), second = collisions(pairs[1]);
-    if (std::min(first, second) > half * half / 145 || std::max(first, second) < half * half / 48) return {};
+    if (std::min(first, second) > half * half / 145 || std::max(first, second) < half * half / 48)
+        return {};
     unsigned best = UINT32_MAX, selected = 0, center = 0;
     for (unsigned shift = 0; shift < 16; ++shift) {
         Histogram freq{};

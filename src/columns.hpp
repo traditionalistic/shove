@@ -8,16 +8,11 @@ using ans::require;
 using Number = std::uint64_t;
 constexpr unsigned limit = 32;
 constexpr Byte marker = 13;
-constexpr unsigned width(Byte b) { return b >= 14 && b <= 31 ? b - marker : 0; }
+constexpr unsigned width(Byte b) {
+    return b >= 14 && b <= 31 ? b - marker : 0;
+}
 
-constexpr auto ten = [] {
-    std::array<Number, 19> powers{1};
-    for (unsigned i = 1; i < powers.size(); ++i) powers[i] = 10 * powers[i - 1];
-    return powers;
-}();
-
-// All arithmetic on predictions and residuals wraps modulo 2^64. A poor
-// prediction costs bytes but never loses digits, including leading zeroes.
+// Unsigned wraparound keeps predictions reversible even when a product overflows.
 enum Method : Byte { absolute, previous, linear, sum, difference, product };
 
 struct Model {
@@ -34,36 +29,41 @@ struct Model {
         }
     }
 
-    Number residual(Number v, Number guess) const {
-        if (method == absolute) return v;
-        Number d = v - guess;
-        return (d << 1) ^ -(d >> 63);
+    Number residual(Number value, Number guess) const {
+        if (method == absolute) return value;
+        Number delta = value - guess;
+        return (delta << 1) ^ -(delta >> 63);
+    }
+
+    Number restore(Number error, Number guess) const {
+        if (method == absolute) return error;
+        return guess + ((error >> 1) ^ -(error & 1));
     }
 };
 
 struct Column {
     std::vector<Number> values;
-    unsigned zeros = 18;
+    unsigned trailing_zeros = 18;
 };
 using Columns = std::array<Column, limit>;
 
 inline Model fit(const Columns& columns, unsigned col) {
     const auto& data = columns[col].values;
-    auto n = std::min<unsigned>(data.size(), 96);
+    auto samples = std::min<unsigned>(data.size(), 96);
     unsigned best = UINT32_MAX;
     Model chosen;
-    auto test = [&](Model m) {
-        unsigned cost = m.method >= sum ? 32 : 0;
+    auto test = [&](Model candidate) {
+        unsigned cost = candidate.method >= sum ? 32 : 0;
         Number last = 0, change = 0;
-        for (unsigned i = 0; i < n; ++i) {
-            auto x = columns[m.a].values[i], y = columns[m.b].values[i];
-            auto error = m.residual(data[i], m.predict(last, change, x, y));
+        for (unsigned i = 0; i < samples; ++i) {
+            auto x = columns[candidate.a].values[i], y = columns[candidate.b].values[i];
+            auto error = candidate.residual(data[i], candidate.predict(last, change, x, y));
             cost += std::bit_width(error);
             if (cost >= best) return;
             change = data[i] - last;
             last = data[i];
         }
-        chosen = m;
+        chosen = candidate;
         best = cost;
     };
     test({absolute});
@@ -93,13 +93,17 @@ inline unsigned parse(View line, Bytes& shape, Number* values) {
         if (col == limit) return 0;
         Number x = 0;
         unsigned start = i;
-        do { x = x * 10 + line[i++] - '0'; } while (i < line.size() && digit(line[i]));
+        do {
+            x = x * 10 + line[i++] - '0';
+        } while (i < line.size() && digit(line[i]));
         unsigned digits = i - start;
         if (digits > 18) return 0;
         shape.push_back(Byte(marker + digits));
         if (i + 1 < line.size() && line[i] == '.' && digit(line[i + 1])) {
             unsigned dot = i++;
-            do { x = x * 10 + line[i++] - '0'; } while (i < line.size() && digit(line[i]));
+            do {
+                x = x * 10 + line[i++] - '0';
+            } while (i < line.size() && digit(line[i]));
             if (i - start > 19) return 0;
             shape.push_back('.');
             shape.push_back(Byte(marker + i - dot - 1));
@@ -113,6 +117,47 @@ inline unsigned slot(View shape) {
     unsigned h = 0;
     for (auto b : shape) h = h * 269 + b;
     return 1 + (h * 0x9e3779b9u >> 24) % 255;
+}
+
+inline void encode_column(Columns& columns, unsigned index, Bytes& out) {
+    auto& column = columns[index];
+    auto scale = powers_of_ten[column.trailing_zeros];
+    if (scale > 1) {
+        for (auto& value : column.values) value /= scale;
+    }
+
+    auto model = fit(columns, index);
+    out.push_back(Byte(8 * column.trailing_zeros + model.method));
+    if (model.method >= sum) out.insert(out.end(), {model.a, model.b});
+
+    Bytes body;
+    body.reserve(column.values.size());
+    unsigned run = 0;
+    auto flush_zeros = [&] {
+        if (!run) return;
+        body.push_back(0);
+        write_int(body, run - 1);
+        run = 0;
+    };
+
+    Number last = 0, change = 0;
+    for (unsigned i = 0; i < column.values.size(); ++i) {
+        auto value = column.values[i];
+        auto guess =
+            model.predict(last, change, columns[model.a].values[i], columns[model.b].values[i]);
+        auto error = model.residual(value, guess);
+        if (error) {
+            flush_zeros();
+            write_int(body, error);
+        } else {
+            ++run;
+        }
+        change = value - last;
+        last = value;
+    }
+    flush_zeros();
+    write_int(out, body.size());
+    out.insert(out.end(), body.begin(), body.end());
 }
 
 inline Bytes encode(View data) {
@@ -143,12 +188,15 @@ inline Bytes encode(View data) {
                 write_int(rows, shape.size());
                 rows.insert(rows.end(), shape.begin(), shape.end());
                 cache[id] = shape;
-            } else rows.push_back(Byte(id));
+            } else {
+                rows.push_back(Byte(id));
+            }
             for (unsigned c = 0; c < n; ++c) {
                 auto& col = columns[c];
                 auto v = values[c];
                 col.values.push_back(v);
-                while (col.zeros && v % ten[col.zeros]) --col.zeros;
+                while (col.trailing_zeros && v % powers_of_ten[col.trailing_zeros])
+                    --col.trailing_zeros;
             }
         }
         start = end;
@@ -159,43 +207,13 @@ inline Bytes encode(View data) {
     write_int(out, rows.size());
     out.insert(out.end(), rows.begin(), rows.end());
     for (unsigned c = 0; c < count; ++c) {
-        auto& col = columns[c];
-        auto scale = ten[col.zeros];
-        if (scale > 1) for (auto& v : col.values) v /= scale;
-        auto model = fit(columns, c);
-        out.push_back(Byte(8 * col.zeros + model.method));
-        if (model.method >= sum) out.insert(out.end(), {model.a, model.b});
-        Bytes body;
-        body.reserve(kept);
-        Number last = 0, change = 0;
-        unsigned run = 0;
-        auto flush = [&] {
-            if (!run) return;
-            body.push_back(0);
-            write_int(body, run - 1);
-            run = 0;
-        };
-        for (unsigned i = 0; i < kept; ++i) {
-            auto v = col.values[i];
-            auto guess = model.predict(last, change, columns[model.a].values[i], columns[model.b].values[i]);
-            auto e = model.residual(v, guess);
-            if (e) {
-                flush();
-                write_int(body, e);
-            } else ++run;
-            change = v - last;
-            last = v;
-        }
-        flush();
-        write_int(out, body.size());
-        out.insert(out.end(), body.begin(), body.end());
+        encode_column(columns, c, out);
         if (out.size() >= data.size()) return {};
     }
     return out;
 }
 
-// Emit exactly the recorded width, including any leading zeroes. Emit
-// the fractional part first so the same value supplies the integer part.
+// Write from right to left so the fractional part leaves the integer part in v.
 inline void digits(Byte* end, unsigned count, Number& v) {
     static constexpr auto pairs = [] {
         std::array<Byte, 200> table{};
@@ -217,34 +235,61 @@ inline void digits(Byte* end, unsigned count, Number& v) {
     }
 }
 
+struct Track {
+    Model model;
+    Number last = 0, change = 0;
+    unsigned trailing_zeros = 0;
+    unsigned run = 0;
+    View body;
+
+    void read_header(ans::Reader& in, unsigned index) {
+        auto code = in.byte();
+        model.method = code & 7;
+        trailing_zeros = code >> 3;
+        require(model.method <= product && trailing_zeros <= 18);
+        if (model.method >= sum) {
+            model.a = in.byte();
+            model.b = in.byte();
+            require(model.a < index && model.b < index);
+        }
+        body = ans::chunk(in.data);
+    }
+
+    Number next_error(unsigned size) {
+        if (run) {
+            --run;
+            return 0;
+        }
+        auto error = read_int<10>(body);
+        if (!error) {
+            auto repeats = read_int(body);
+            require(repeats < size);
+            run = unsigned(repeats);
+        }
+        return error;
+    }
+
+    Number next_value(std::span<const Track> tracks, unsigned digits, unsigned size) {
+        auto guess = model.predict(last, change, tracks[model.a].last, tracks[model.b].last);
+        auto value = model.restore(next_error(size), guess);
+        change = value - last;
+        last = value;
+
+        // Validate the unscaled value first so multiplication cannot wrap.
+        auto significant = digits - std::min(digits, trailing_zeros);
+        require(value < powers_of_ten[significant]);
+        return value * powers_of_ten[trailing_zeros];
+    }
+};
+
 inline Bytes decode(View data, unsigned size) {
-    struct Track {
-        Model model;
-        Number scale = 1, last = 0, change = 0;
-        unsigned zeros = 0;
-        unsigned run = 0;
-        View body;
-    };
     std::array<Track, limit> tracks{};
     std::array<View, 256> cache{};
     ans::Reader in{data};
     unsigned count = in.byte();
     require(count >= 2 && count <= limit);
     auto rows = ans::chunk(in.data);
-    for (unsigned c = 0; c < count; ++c) {
-        auto& t = tracks[c];
-        auto code = in.byte();
-        t.model.method = code & 7;
-        require(t.model.method <= product && (code >> 3) <= 18);
-        t.zeros = code >> 3;
-        t.scale = ten[t.zeros];
-        if (t.model.method >= sum) {
-            t.model.a = in.byte();
-            t.model.b = in.byte();
-            require(t.model.a < c && t.model.b < c);
-        }
-        t.body = ans::chunk(in.data);
-    }
+    for (unsigned c = 0; c < count; ++c) tracks[c].read_header(in, c);
     require(in.data.empty());
     Bytes out(size);
     unsigned pos = 0;
@@ -266,38 +311,24 @@ inline Bytes decode(View data, unsigned size) {
                 continue;
             }
             require(c < count);
-            auto& t = tracks[c++];
-            Number e = 0;
-            if (t.run) --t.run;
-            else {
-                e = read_int<10>(t.body);
-                if (!e) {
-                    auto run = read_int(t.body);
-                    require(run < size);
-                    t.run = unsigned(run);
-                }
-            }
-            auto m = t.model;
-            auto guess = m.predict(t.last, t.change, tracks[m.a].last, tracks[m.b].last);
-            auto v = m.method == absolute ? e : guess + ((e >> 1) ^ -(e & 1));
-            t.change = v - t.last;
-            t.last = v;
-            auto frac = i + 2 < shape.size() && shape[i + 1] == '.' ? width(shape[i + 2]) : 0;
-            require(w + frac <= 18 && w + frac + (frac != 0) <= size - pos);
-            require(v < ten[w + frac - std::min(w + frac, t.zeros)]);
-            v *= t.scale;
-            if (frac) {
-                digits(out.data() + pos + w + 1 + frac, frac, v);
+            auto fraction = i + 2 < shape.size() && shape[i + 1] == '.' ? width(shape[i + 2]) : 0;
+            auto digits_count = w + fraction;
+            auto length = digits_count + (fraction != 0);
+            require(digits_count <= 18 && length <= size - pos);
+            auto value = tracks[c++].next_value(tracks, digits_count, size);
+            if (fraction) {
+                digits(out.data() + pos + length, fraction, value);
                 out[pos + w] = '.';
                 i += 2;
             }
-            digits(out.data() + pos + w, w, v);
-            pos += w + frac + (frac != 0);
+            digits(out.data() + pos + w, w, value);
+            pos += length;
         }
         require(!c || c == count);
     }
-    for (const auto& t : tracks) require(t.body.empty() && !t.run);
+    for (const auto& track : tracks) require(track.body.empty() && !track.run);
     require(pos == size);
     return out;
 }
+
 } // namespace shove::columns

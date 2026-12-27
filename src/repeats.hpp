@@ -79,38 +79,37 @@ inline std::vector<Match> find(View data, bool align) {
     std::vector<Match> matches;
     auto p = data.data();
     unsigned last = 0, distance = 0;
-    auto extend = [&](Match& best, unsigned i, unsigned d) {
-        if (!d || d > i || word(p + i - d) != word(p + i) ||
-            word(p + i + 32 - d) != word(p + i + 32)) return;
-        unsigned a = i, b = i + 8;
-        auto low = std::max(last, d);
-        while (a >= low + 8 && word(p + a - 8) == word(p + a - 8 - d)) a -= 8;
-        while (a > low && p[a - 1] == p[a - d - 1]) --a;
-        while (b + 8 <= n && word(p + b) == word(p + b - d)) b += 8;
-        while (b < n && p[b] == p[b - d]) ++b;
-        if (align) b -= (b - a) % 4;
-        if (b - a > best.length) best = {a, b - a, d};
+    auto extend = [&](Match& best, unsigned i, unsigned offset) {
+        if (!offset || offset > i || word(p + i - offset) != word(p + i) ||
+            word(p + i + 32 - offset) != word(p + i + 32))
+            return;
+        unsigned begin = i, end = i + 8;
+        auto lower_bound = std::max(last, offset);
+        while (begin >= lower_bound + 8 && word(p + begin - 8) == word(p + begin - 8 - offset))
+            begin -= 8;
+        while (begin > lower_bound && p[begin - 1] == p[begin - offset - 1]) --begin;
+        while (end + 8 <= n && word(p + end) == word(p + end - offset)) end += 8;
+        while (end < n && p[end] == p[end - offset]) ++end;
+        if (align) end -= (end - begin) % 4;
+        if (end - begin > best.length) best = {begin, end - begin, offset};
     };
     auto follow = [&](Match best, bool local) {
         do {
             matches.push_back(best);
             last = best.at + best.length;
-            // An edit often preserves the offset or changes it by the same
-            // amount as the previous edit.
+            // Successive edits often change the offset by the same amount.
             auto next = distance ? 2 * best.distance - distance : best.distance;
             distance = best.distance;
             if (last + minimum > n) break;
             best = {};
             extend(best, last + 16, next);
             if (local && best.length < minimum) {
-                for (int delta = -16; delta <= 16; ++delta)
-                    extend(best, last + 16, distance + delta);
+                for (int delta = -16; delta <= 16; ++delta) extend(best, last + 16, distance + delta);
             }
         } while (best.length >= minimum);
     };
 
-    // An incompressible prefix followed by an edited copy often needs no
-    // index. Keep this shortcut only if less than one match remains.
+    // Skip the full index if the prefix match covers all but a short tail.
     if (!align && n >= 65536 && noisy(data.first(65536))) {
         std::string_view bytes(reinterpret_cast<const char*>(p), n);
         auto d = bytes.substr(0, n - n / 4).find(bytes.substr(0, minimum), 1);
@@ -130,7 +129,9 @@ inline std::vector<Match> find(View data, bool align) {
         auto key = word(p + base);
         if (!key) {
             unsigned start = base;
-            do { base += 8; } while (base + 8 <= n && !word(p + base));
+            do {
+                base += 8;
+            } while (base + 8 <= n && !word(p + base));
             if (start >= last && base - start > 8192) {
                 unsigned length = base - start - (align ? 4 : 1);
                 matches.push_back({start + 1, length, 1});
@@ -142,8 +143,8 @@ inline std::vector<Match> find(View data, bool align) {
         // Select roughly one anchor in 32 at any byte alignment. Test eight
         // positions at once, with five independent low bits per byte.
         constexpr auto ones = sorted::ones;
-        auto h = key ^ (word(p + base + 5) >> 3) ^ word(p + base + 32)
-                 ^ ((word(p + base + 17) << 2) & (28 * ones));
+        auto h = key ^ (word(p + base + 5) >> 3) ^ word(p + base + 32) ^
+                 ((word(p + base + 17) << 2) & (28 * ones));
         auto v = (h ^ (7 * ones)) & (31 * ones);
         auto mask = ~(v + 127 * ones) & (128 * ones);
         while (mask) {
@@ -156,7 +157,9 @@ inline std::vector<Match> find(View data, bool align) {
             Match best;
             extend(best, i, distance);
             if (best.length < minimum) {
-                for (auto v : candidates) if (v) extend(best, i, i - (v - 1));
+                for (auto candidate : candidates) {
+                    if (candidate) extend(best, i, i - (candidate - 1));
+                }
             }
             if (best.length < minimum) continue;
             follow(best, false);
@@ -214,15 +217,19 @@ inline std::vector<Match> select(View data) {
     if (data.size() < 65536) return {};
     auto sample = fast::probe(data);
     bool wide = data.size() > sorted::block_size;
-    if (!wide && !(noisy(sample) ? scattered(data, data.size()) : likely(data))) return {};
+    if (!wide) {
+        bool repeats = noisy(sample) ? scattered(data, data.size()) : likely(data);
+        if (!repeats) return {};
+    }
     auto matches = find(data, fast::signal(sample));
     unsigned removed = 0;
     for (auto m : matches) removed += m.length;
     if (removed < data.size() / (wide ? 16 : 8)) return {};
 
     // A short exact period already has a compact representation in SHV2.
-    if (matches.size() == 1 && data.size() <= sorted::block_size &&
-        matches[0].at <= fast::max_period && matches[0].at + removed == data.size()) return {};
+    if (!wide && matches.size() == 1 && matches[0].at <= fast::max_period &&
+        matches[0].at + removed == data.size())
+        return {};
 
     return matches;
 }
@@ -234,8 +241,10 @@ inline Stripped strip(Bytes& data, std::vector<Match> matches) {
     ans::Encoder coder(7, matches.size() * 7);
     Distances offsets;
     auto put = [&](unsigned slot, unsigned v) {
-        if (!coded) write_int(commands, v);
-        else if (v < 32768) coder.put(slot, v);
+        if (!coded)
+            write_int(commands, v);
+        else if (v < 32768)
+            coder.put(slot, v);
         else {
             coder.put(slot, 32768 | (v & 32767));
             coder.put(slot + 3, v >> 15);
@@ -291,8 +300,7 @@ inline void restore_to(View literals, View commands, std::span<Byte> out, Publis
         return (hi << 15) | (v & 32767);
     };
 
-    // Split long literals and matches at the same boundaries. Only completed
-    // prefixes can be read by the hash and output workers.
+    // Hash and output workers may read only completed prefixes.
     constexpr std::size_t step = 1u << 20;
     std::size_t pos = 0, next = step;
     auto advance = [&](std::size_t length, auto copy) {
@@ -326,8 +334,10 @@ inline void restore_to(View literals, View commands, std::span<Byte> out, Publis
         advance(length, [&](std::size_t end) { expand_copy(out.first(end), pos, distance); });
         left -= length;
     }
-    if (coder) coder->finish();
-    else require(in.data.empty());
+    if (coder)
+        coder->finish();
+    else
+        require(in.data.empty());
     advance(literals.size(), keep);
     require(pos == size);
 }

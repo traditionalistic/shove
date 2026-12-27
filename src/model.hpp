@@ -43,12 +43,16 @@ public:
     int bit(int probability, int value) {
         auto cut = low + std::uint32_t((std::uint64_t(high - low) * probability) >> 16);
         if constexpr (reading) value = code <= cut;
-        if (value) high = cut;
-        else low = cut + 1;
+        if (value)
+            high = cut;
+        else
+            low = cut + 1;
 
         while ((low ^ high) < (1u << 24)) {
-            if constexpr (reading) code = (code << 8) | take();
-            else output.push_back(Byte(low >> 24));
+            if constexpr (reading)
+                code = (code << 8) | take();
+            else
+                output.push_back(Byte(low >> 24));
             low <<= 8;
             high = (high << 8) | 255;
         }
@@ -98,9 +102,7 @@ struct Tables {
         for (int i = 0; i <= 1024; ++i) rate[i] = 16384 / (i + 1);
     }
 
-    int probability(int score) const {
-        return sigmoid[limit + std::clamp(score, -limit, limit)];
-    }
+    int probability(int score) const { return sigmoid[limit + std::clamp(score, -limit, limit)]; }
 };
 
 inline const Tables tables;
@@ -118,11 +120,9 @@ struct Estimate {
 struct alignas(64) Bucket {
     struct Row {
         Byte tag;
-        Byte states[15];  // One binary tree for the next four bits.
+        Byte states[15]; // One binary tree for the next four bits.
 
-        int evidence() const {
-            return (states[0] & 15) + (states[0] >> 4);
-        }
+        int evidence() const { return (states[0] & 15) + (states[0] >> 4); }
     };
     Row rows[4];
 
@@ -198,8 +198,10 @@ public:
         int alternate = second.gap ? history[pos - second.gap] : 0;
         int previous = pos > best.gap ? history[pos - best.gap - 1] : 0;
         int slope = (primary + last - previous) & 255;
-        int extrapolated = pos >= 2 * best.gap ? (2 * primary - history[pos - 2 * best.gap]) & 255 : primary;
-        return {primary, alternate, previous, slope, extrapolated, int(std::bit_width(unsigned(best.score)))};
+        int extrapolated =
+            pos >= 2 * best.gap ? (2 * primary - history[pos - 2 * best.gap]) & 255 : primary;
+        return {primary, alternate,    previous,
+                slope,   extrapolated, int(std::bit_width(unsigned(best.score)))};
     }
 };
 
@@ -294,15 +296,29 @@ class Predictor {
         advance_match(history, suffix[4]);
         auto f = tracks.advance(history, match_length, match_pos);
 
-        keys = {
-            0, suffix[1], suffix[2], suffix[3], suffix[4], suffix[6], suffix[9], suffix[14],
-            pos >= 2 ? unsigned(history[pos - 2]) : 0, word, prior_word * 17 + word, classes * 17 + last,
-            unsigned(f.primary), unsigned(f.primary * 256 + last), unsigned(f.slope * 8 + f.confidence),
-            (classes & 0x1ff) * 257 + last, (classes & 0x3ffff) * 257 + suffix[2], classes & 0xffffff,
-            (older_word * 127 + prior_word) * 269 + word, unsigned(f.alternate * 256 + last),
-            unsigned(f.extrapolated * 8 + f.confidence), unsigned(f.alternate * 256 + f.primary),
-            unsigned((f.previous * 256 + last) * 257 + f.primary)
-        };
+        keys = {0,
+                suffix[1],
+                suffix[2],
+                suffix[3],
+                suffix[4],
+                suffix[6],
+                suffix[9],
+                suffix[14],
+                pos >= 2 ? unsigned(history[pos - 2]) : 0,
+                word,
+                prior_word * 17 + word,
+                classes * 17 + last,
+                unsigned(f.primary),
+                unsigned(f.primary * 256 + last),
+                unsigned(f.slope * 8 + f.confidence),
+                (classes & 0x1ff) * 257 + last,
+                (classes & 0x3ffff) * 257 + suffix[2],
+                classes & 0xffffff,
+                (older_word * 127 + prior_word) * 269 + word,
+                unsigned(f.alternate * 256 + last),
+                unsigned(f.extrapolated * 8 + f.confidence),
+                unsigned(f.alternate * 256 + f.primary),
+                unsigned((f.previous * 256 + last) * 257 + f.primary)};
         if (text_score <= 0 && pos >= 4) {
             keys[9] = history[pos - 4];
             keys[10] = history[pos - 3] * 256 + last;
@@ -357,8 +373,7 @@ public:
         } else if (match_length) {
             strength = int(std::bit_width(match_length - 3));
         }
-        // The encoder knows the high nibble up front. On decode a match can
-        // predict it. Only prefetch here: row replacement must stay in order.
+        // Prefetch a predicted high nibble, but keep row replacement in decode order.
         Hashes hashes[2];
         prefetch(1, hashes[1]);
         const int predicted = 16 + ((reading ? expected : value) >> 4);
@@ -388,22 +403,22 @@ public:
                 int guess = (expected >> shift) & 1;
                 signals.back() = strength ? (guess ? 256 : -256) * (strength + 2) : 0;
 
-                Weights& a = by_order[order + (strength ? 10 : 0)];
-                Weights& b = by_prefix[prefix];
-                Weights& c = by_byte[last];
-                Weights& d = by_class[order * 32 + ((classes >> 2) & 31)];
-                Weights& e = by_match[strength * 32 + guess * 16 + (prefix & 15)];
+                Weights& order_weights = by_order[order + (strength ? 10 : 0)];
+                Weights& prefix_weights = by_prefix[prefix];
+                Weights& byte_weights = by_byte[last];
+                Weights& class_weights = by_class[order * 32 + ((classes >> 2) & 31)];
+                Weights& match_weights = by_match[strength * 32 + guess * 16 + (prefix & 15)];
                 std::int64_t sum = 0;
                 for (int i = 0; i <= contexts; ++i)
-                    sum += std::int64_t(signals[i]) * (a[i] + b[i] + c[i] + d[i] + e[i]);
+                    sum += std::int64_t(signals[i]) *
+                           (order_weights[i] + prefix_weights[i] + byte_weights[i] + class_weights[i] +
+                            match_weights[i]);
                 int score = int(sum >> 16);
-                int p = tables.probability(score);
-                int bit = calibration[prefix].code(coder, score, p, (value >> shift) & 1);
+                int probability = tables.probability(score);
+                int bit = calibration[prefix].code(coder, score, probability, (value >> shift) & 1);
 
-                // Online gradient update. Both sides see the same bit before learning.
-                int error = (bit << 16) - p;
-                // These five rows belong to disjoint arrays. UBSan adds
-                // checks to each access that prevent Clang from vectorizing.
+                int error = (bit << 16) - probability;
+                // The weight arrays are disjoint. UBSan checks prevent vectorization.
 #if defined(__clang__)
 #if !__has_feature(undefined_behavior_sanitizer)
 #pragma clang loop vectorize(assume_safety)
@@ -411,11 +426,11 @@ public:
 #endif
                 for (int i = 0; i <= contexts; ++i) {
                     int delta = (error * signals[i] + (1 << 18)) >> 19;
-                    a[i] = std::clamp(a[i] + delta, -120000, 120000);
-                    b[i] = std::clamp(b[i] + delta, -120000, 120000);
-                    c[i] = std::clamp(c[i] + delta, -120000, 120000);
-                    d[i] = std::clamp(d[i] + delta, -120000, 120000);
-                    e[i] = std::clamp(e[i] + delta, -120000, 120000);
+                    order_weights[i] = std::clamp(order_weights[i] + delta, -120000, 120000);
+                    prefix_weights[i] = std::clamp(prefix_weights[i] + delta, -120000, 120000);
+                    byte_weights[i] = std::clamp(byte_weights[i] + delta, -120000, 120000);
+                    class_weights[i] = std::clamp(class_weights[i] + delta, -120000, 120000);
+                    match_weights[i] = std::clamp(match_weights[i] + delta, -120000, 120000);
                 }
 #if defined(__clang__)
 #pragma clang loop unroll_count(4)
@@ -439,7 +454,7 @@ inline Bytes compress(View input, std::size_t limit) {
     RangeCoder<false> coder;
     for (std::size_t i = 0; i < input.size(); ++i) {
         model->process(coder, input.first(i), input[i]);
-        // Emitted bytes are final. The terminator costs four more.
+        // The range terminator needs four more bytes.
         if (coder.output.size() + 4 >= limit) return {};
     }
     coder.finish();
@@ -450,8 +465,7 @@ inline Bytes decompress(View input, std::size_t size) {
     auto model = std::make_unique<Predictor>(size);
     RangeCoder<true> coder(input);
     Bytes output(size);
-    for (std::size_t i = 0; i < size; ++i)
-        output[i] = model->process(coder, View(output).first(i), 0);
+    for (std::size_t i = 0; i < size; ++i) output[i] = model->process(coder, View(output).first(i), 0);
     coder.finish();
     return output;
 }

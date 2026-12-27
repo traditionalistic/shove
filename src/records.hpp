@@ -20,8 +20,7 @@ inline Byte separator(View data) {
     return best;
 }
 
-// Include the delimiter in the value. This also preserves blank fields,
-// embedded punctuation, line endings and fragments at both block edges.
+// Include the delimiter to preserve blank fields, line endings and partial records.
 inline unsigned length(View field, Byte sep) {
     unsigned i = 0;
     while (i + 8 <= field.size()) {
@@ -54,12 +53,29 @@ inline unsigned prefix(View a, View b) {
 struct History {
     unsigned ids[recent]{};
 
+    unsigned rank_of(unsigned id) const {
+        for (unsigned i = 0; i < recent; ++i) {
+            if (ids[i] == id) return i;
+        }
+        return recent + id;
+    }
+
     void remember(unsigned rank, unsigned id) {
         auto n = std::min(rank, recent - 1);
         if (n) std::memmove(ids + 1, ids, n * sizeof(unsigned));
         ids[0] = id;
     }
 };
+
+inline unsigned hash_field(View value, unsigned column, unsigned bits) {
+    auto hash = column * 0x517cc1b727220a95ull + value.size();
+    if (value.size() >= 8) {
+        hash ^= word(value.data()) ^ std::rotl(word(value.data() + value.size() - 8), 23);
+    } else {
+        for (Byte b : value) hash = hash * 263 + b;
+    }
+    return (hash * 0x9e3779b97f4a7c15ull) >> (64 - bits);
+}
 
 inline Bytes encode(View input, Byte sep) {
     struct Field : History {
@@ -71,48 +87,42 @@ inline Bytes encode(View input, Byte sep) {
     struct Entry {
         unsigned pos = 0, tag = 0;
     };
-    unsigned bits = std::clamp<int>(std::bit_width(input.size()) - 4, 10, 20);
+    unsigned bits = std::clamp(int(std::bit_width(input.size())) - 4, 10, 20);
     std::vector<Entry> index(1u << bits);
     Bytes codes;
     codes.reserve(input.size() / 8);
-    unsigned col = 0, bytes = 0;
+    unsigned column = 0, literal_bytes = 0;
     for (unsigned i = 0; i < input.size();) {
-        auto& f = fields[col];
+        auto& field = fields[column];
         auto n = length(input.subspan(i), sep);
-        auto x = input.subspan(i, n);
-        auto h = col * 0x517cc1b727220a95ull + n;
-        if (n >= 8) h ^= word(x.data()) ^ std::rotl(word(x.data() + n - 8), 23);
-        else for (auto b : x) h = h * 263 + b;
-        auto& entry = index[(h * 0x9e3779b97f4a7c15ull) >> (64 - bits)];
+        auto value = input.subspan(i, n);
+        auto& entry = index[hash_field(value, column, bits)];
         unsigned rank = recent;
         // The final fragment might be an unterminated prefix of an older value.
-        if (entry.tag && entry.tag % slots == col && i + n < input.size() &&
-            !std::memcmp(input.data() + entry.pos, x.data(), n)) {
-            auto id = entry.tag / slots;
-            rank = 0;
-            while (rank < recent && f.ids[rank] != id) ++rank;
-            if (rank == recent) rank += id;
+        if (entry.tag && entry.tag % slots == column && i + n < input.size() &&
+            !std::memcmp(input.data() + entry.pos, value.data(), n)) {
+            rank = field.rank_of(entry.tag / slots);
         } else {
-            entry = {i, ++f.count * slots + col};
-            auto common = prefix(x, f.last);
-            auto before = f.literals.size();
-            write_int(f.literals, common);
-            f.literals.insert(f.literals.end(), x.begin() + common, x.end());
-            bytes += f.literals.size() - before;
-            f.last = x;
+            entry = {i, ++field.count * slots + column};
+            auto common = prefix(value, field.last);
+            auto before = field.literals.size();
+            write_int(field.literals, common);
+            field.literals.insert(field.literals.end(), value.begin() + common, value.end());
+            literal_bytes += field.literals.size() - before;
+            field.last = value;
         }
-        f.remember(rank, entry.tag / slots);
+        field.remember(rank, entry.tag / slots);
         write_int(codes, rank);
-        if (bytes + codes.size() >= input.size()) return {};
-        col = x.back() == '\n' ? 0 : (col + 1) % slots;
+        if (literal_bytes + codes.size() >= input.size()) return {};
+        column = value.back() == '\n' ? 0 : (column + 1) % slots;
         i += n;
     }
     Bytes out;
-    out.reserve(bytes + codes.size() + 5 * slots + 1);
+    out.reserve(literal_bytes + codes.size() + 5 * slots + 1);
     out.push_back(sep);
-    for (const auto& f : fields) {
-        write_int(out, f.literals.size());
-        out.insert(out.end(), f.literals.begin(), f.literals.end());
+    for (const auto& field : fields) {
+        write_int(out, field.literals.size());
+        out.insert(out.end(), field.literals.begin(), field.literals.end());
     }
     out.insert(out.end(), codes.begin(), codes.end());
     if (out.size() >= input.size()) return {};
@@ -121,7 +131,9 @@ inline Bytes encode(View input, Byte sep) {
 
 inline Bytes decode(View data, unsigned size) {
     require(!data.empty() && data.size() < size);
-    struct Value { unsigned pos, length; };
+    struct Value {
+        unsigned pos, length;
+    };
     struct Field : History {
         View literals;
         std::vector<Value> values;
@@ -130,46 +142,46 @@ inline Bytes decode(View data, unsigned size) {
     auto sep = data.front();
     require(std::find(std::begin(separators), std::end(separators), sep) != std::end(separators));
     data = data.subspan(1);
-    for (auto& f : fields) {
+    for (auto& field : fields) {
         auto n = read_int(data);
         require(n <= data.size());
-        f.literals = data.first(n);
+        field.literals = data.first(n);
         data = data.subspan(n);
     }
     Bytes out(size);
-    unsigned col = 0, pos = 0;
+    unsigned column = 0, pos = 0;
     while (pos < size) {
-        auto& f = fields[col];
+        auto& field = fields[column];
         auto code = read_int(data);
         require(code <= recent + size);
         unsigned rank = unsigned(code), id;
         if (rank == recent) {
-            auto common = read_int(f.literals);
-            require(!f.literals.empty());
-            auto n = length(f.literals, sep);
+            auto common = read_int(field.literals);
+            require(!field.literals.empty());
+            auto n = length(field.literals, sep);
             require(n + common <= size - pos);
             if (common) {
-                require(!f.values.empty() && common < f.values.back().length);
-                std::memcpy(out.data() + pos, out.data() + f.values.back().pos, common);
+                require(!field.values.empty() && common < field.values.back().length);
+                std::memcpy(out.data() + pos, out.data() + field.values.back().pos, common);
             }
-            std::memcpy(out.data() + pos + common, f.literals.data(), n);
-            f.literals = f.literals.subspan(n);
-            f.values.push_back({pos, n + unsigned(common)});
-            id = f.values.size();
+            std::memcpy(out.data() + pos + common, field.literals.data(), n);
+            field.literals = field.literals.subspan(n);
+            field.values.push_back({pos, n + unsigned(common)});
+            id = field.values.size();
             pos += n + common;
         } else {
-            id = rank < recent ? f.ids[rank] : rank - recent;
-            require(id && id <= f.values.size());
-            auto [start, n] = f.values[id - 1];
+            id = rank < recent ? field.ids[rank] : rank - recent;
+            require(id && id <= field.values.size());
+            auto [start, n] = field.values[id - 1];
             require(n <= size - pos);
             std::memcpy(out.data() + pos, out.data() + start, n);
             pos += n;
         }
-        f.remember(rank, id);
-        col = out[pos - 1] == '\n' ? 0 : (col + 1) % slots;
+        field.remember(rank, id);
+        column = out[pos - 1] == '\n' ? 0 : (column + 1) % slots;
     }
     require(data.empty());
-    for (const auto& f : fields) require(f.literals.empty());
+    for (const auto& field : fields) require(field.literals.empty());
     return out;
 }
 

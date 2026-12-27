@@ -110,8 +110,7 @@ inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
     Block best{raw, {}};
     auto limit = [&] { return best.mode == raw ? data.size() : best.data.size(); };
     auto consider = [&](Byte mode, Bytes encoded) {
-        if (!encoded.empty() && encoded.size() < limit())
-            best = {mode, std::move(encoded)};
+        if (!encoded.empty() && encoded.size() < limit()) best = {mode, std::move(encoded)};
     };
 
     if (data.size() > 12) consider(copies, copy_encode(data));
@@ -136,8 +135,7 @@ inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
             filter_decimals(transformed, filter - decimals + 1, false);
             return compress(transformed, cutoff);
         };
-        // A single block can use the second worker to test its filter.
-        // Always compare in the same order, including ties.
+        // Compare in a fixed order so scheduling cannot break ties.
         std::future<Bytes> trial;
         if (filter != raw && budget > 1 && data.size() >= 65536)
             trial = std::async(std::launch::async, filtered, limit());

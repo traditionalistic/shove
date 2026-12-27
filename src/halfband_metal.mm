@@ -27,7 +27,7 @@ struct Filter {
                 device const int* p = input + 384 + i;
                 long sum = 1 << 25;
                 for (int j = 0; j < 192; ++j)
-                    sum += long(taps[j]) * (p[-2*j] + p[2*j + 2]);
+                    sum += long(taps[j]) * (p[-2 * j] + p[2 * j + 2]);
                 output[i] = int(sum >> 26);
             }
         )metal";
@@ -47,8 +47,9 @@ bool metal(View source, const std::function<void()>& overlap,
         constexpr unsigned pad = 2 * taps.size();
         unsigned n = source.size() / 3;
         auto src = [filter.device newBufferWithLength:(n + 2 * pad) * sizeof(int)
-                                             options:MTLResourceStorageModeShared];
-        auto dst = [filter.device newBufferWithLength:n * sizeof(int) options:MTLResourceStorageModeShared];
+                                              options:MTLResourceStorageModeShared];
+        auto dst = [filter.device newBufferWithLength:n * sizeof(int)
+                                              options:MTLResourceStorageModeShared];
         if (!src || !dst) return false;
         auto p = static_cast<int*>(src.contents);
         std::fill_n(p, pad, 0);

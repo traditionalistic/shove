@@ -53,7 +53,7 @@ struct Decimal {
     int fraction = 0;
 };
 
-inline constexpr auto powers = [] {
+inline constexpr auto powers_of_ten = [] {
     std::array<std::uint64_t, 19> table{1};
     for (unsigned i = 1; i < table.size(); ++i) table[i] = table[i - 1] * 10;
     return table;
@@ -84,21 +84,22 @@ void scan_decimals(View input, Visit visit) {
         if (i != integer_end) number.fraction = int(i - integer_end - 1);
         for (auto j = start; j < i; ++j)
             if (j != integer_end) number.value = number.value * 10 + input[j] - '0';
-        visit(number, powers[digits], start, i);
+        visit(number, powers_of_ten[digits], start, i);
     }
 }
 
 inline std::uint64_t predict_decimal(Decimal previous, int fraction, std::uint64_t modulus) {
     int change = fraction - previous.fraction;
     if (change < 0) {
-        auto divisor = powers[-change];
+        auto divisor = powers_of_ten[-change];
         return ((previous.value + divisor / 2) / divisor) % modulus;
     }
-    auto factor = powers[change];
+    auto factor = powers_of_ten[change];
     return previous.value % (modulus / factor) * factor;
 }
 
-inline std::uint64_t fold_decimal(std::uint64_t value, std::uint64_t prediction, std::uint64_t modulus) {
+inline std::uint64_t fold_decimal(std::uint64_t value, std::uint64_t prediction,
+                                  std::uint64_t modulus) {
     auto distance = (value + modulus - prediction) % modulus;
     return distance < modulus / 2 ? 2 * distance : 2 * (modulus - distance) - 1;
 }

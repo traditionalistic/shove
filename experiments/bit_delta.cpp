@@ -17,8 +17,7 @@ Bytes read_file(const char* name) {
         throw std::runtime_error("expected a readable file up to 512 MiB");
     Bytes data(size);
     input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(data.data()), size))
-        throw std::runtime_error("short read");
+    if (!input.read(reinterpret_cast<char*>(data.data()), size)) throw std::runtime_error("short read");
     return data;
 }
 
@@ -46,13 +45,12 @@ void write_int(Bytes& out, size_t value) {
 }
 
 void apply_xor(Bytes& data, const Bytes& base, size_t start, size_t end, int64_t shift) {
-    for (size_t i = start; i < end; ++i)
-        data[i] ^= predict(base, int64_t(i) * 8 + shift);
+    for (size_t i = start; i < end; ++i) data[i] ^= predict(base, int64_t(i) * 8 + shift);
 }
 
 // Test up to 64 preceding bytes and put the boundary where the XOR has fewest set bits.
-size_t choose_split(const Bytes& base, const Bytes& target, size_t previous_end,
-                    size_t begin, int64_t shift, int64_t next) {
+size_t choose_split(const Bytes& base, const Bytes& target, size_t previous_end, size_t begin,
+                    int64_t shift, int64_t next) {
     int cost = 0;
     int best = 0;
     size_t split = begin;
@@ -72,7 +70,7 @@ size_t choose_split(const Bytes& base, const Bytes& target, size_t previous_end,
 }
 
 Bytes encode(const Bytes& base, const Bytes& target, unsigned phases) {
-    // One 32-bit position per slot. Collisions only cost missed matches.
+    // Hash collisions can cost matches, so verify every candidate.
     size_t slots = std::bit_ceil(std::max<size_t>(base.size() / 4, 2));
     std::vector<uint32_t> index(slots, UINT32_MAX);
     constexpr uint64_t mask = 0x00ffffffffffffffULL;
@@ -80,10 +78,9 @@ Bytes encode(const Bytes& base, const Bytes& target, unsigned phases) {
         auto hash = (value & mask) * 0x9e3779b97f4a7c15ULL;
         return hash >> (64 - std::countr_zero(slots));
     };
-    for (size_t j = 0; j + 8 <= base.size(); j += 8)
-        index[slot(word(&base[j]))] = j;
+    for (size_t j = 0; j + 8 <= base.size(); j += 8) index[slot(word(&base[j]))] = j;
 
-    Bytes commands(4);  // Reserve the little-endian byte count of the command stream.
+    Bytes commands(4); // Reserve the little-endian byte count of the command stream.
     Bytes residual = target;
     size_t start = 0;
     size_t previous_end = 0;
@@ -129,7 +126,6 @@ Bytes encode(const Bytes& base, const Bytes& target, unsigned phases) {
     return commands;
 }
 
-// Self-check for this experiment's own stream.
 Bytes replay(const Bytes& base, const Bytes& stream) {
     if (stream.size() < 4) throw std::runtime_error("missing header");
     uint32_t length;
@@ -167,8 +163,7 @@ int main(int argc, char** argv) try {
     auto base = read_file(argv[2]);
     auto target = read_file(argv[3]);
     auto patch = encode(base, target, argv[1][0] - '0');
-    if (replay(base, patch) != target)
-        throw std::runtime_error("round trip failed");
+    if (replay(base, patch) != target) throw std::runtime_error("round trip failed");
     std::cout.write(reinterpret_cast<const char*>(patch.data()), patch.size()).flush();
     return std::cout ? 0 : 1;
 } catch (const std::exception& e) {

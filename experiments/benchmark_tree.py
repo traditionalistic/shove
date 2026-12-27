@@ -36,6 +36,12 @@ def measure(command, stdin=None):
     return time.perf_counter() - start
 
 
+def create_tar(tar, names):
+    owner = ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"]
+    metadata = ["--no-mac-metadata", "--no-xattrs", "--no-acls", "--no-fflags"]
+    return measure(["bsdtar", "-cf", tar, "--format=ustar", *owner, *metadata, "-T", names])
+
+
 def compare(exe, method, temp, files):
     restored = temp / "restored"
     restored.mkdir()
@@ -56,17 +62,21 @@ def compare(exe, method, temp, files):
         archive = temp / "tree.shv"
         tar = temp / "tree.tar"
         flags = [] if method == "shove" else ["--" + method]
-        tar_pack = measure(["bsdtar", "-cf", tar, "--format=ustar", "--uid", "0", "--gid", "0",
-                            "--uname", "root", "--gname", "root", "--no-mac-metadata", "--no-xattrs",
-                            "--no-acls", "--no-fflags", "-T", names])
+        tar_pack = create_tar(tar, names)
         pack = tar_pack + measure([exe, "pack", *flags, tar, archive])
         unpack = measure([exe, "unpack", archive, temp / "decoded.tar"])
         tar_unpack = measure(["bsdtar", "-xf", temp / "decoded.tar", "-C", restored])
         unpack += tar_unpack
     if manifest(restored, ["."]) != files:
         sys.exit(f"{method} did not restore the file names and contents")
-    return (archive.stat().st_size, f"{pack:.5f}", f"{unpack:.5f}", f"{tar_pack:.5f}",
-            f"{tar_unpack:.5f}", sha256(archive))
+    return (
+        archive.stat().st_size,
+        f"{pack:.5f}",
+        f"{unpack:.5f}",
+        f"{tar_pack:.5f}",
+        f"{tar_unpack:.5f}",
+        sha256(archive),
+    )
 
 
 def main():
@@ -74,9 +84,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--baseline", help="another shove binary to compare in experimental mode")
-    parser.add_argument("--only", help="comma-separated subset of " + ",".join(methods + ["shove", "baseline"]))
+    parser.add_argument(
+        "--only", help="comma-separated subset of " + ",".join(methods + ["shove", "baseline"])
+    )
     parser.add_argument("exe", help="path to shove")
-    parser.add_argument("dirs", nargs="+", type=Path, help="directories relative to the current directory")
+    parser.add_argument(
+        "dirs", nargs="+", type=Path, help="directories relative to the current directory"
+    )
     args = parser.parse_args()
     if args.baseline:
         methods.insert(methods.index("experimental"), "baseline")
@@ -84,8 +98,14 @@ def main():
     if args.repeat < 1 or any(m not in methods + ["shove"] for m in selected):
         parser.error("invalid repetition count or method")
     for folder in args.dirs:
-        if (not folder.parts or folder.is_absolute() or ".." in folder.parts or not folder.is_dir()
-                or folder.resolve() != Path.cwd() / folder or str(folder).startswith("-")):
+        if (
+            not folder.parts
+            or folder.is_absolute()
+            or ".." in folder.parts
+            or not folder.is_dir()
+            or folder.resolve() != Path.cwd() / folder
+            or str(folder).startswith("-")
+        ):
             parser.error(f"expected a relative directory without symlinks: {folder}")
     files = manifest(Path.cwd(), args.dirs)
     if not files:
@@ -95,14 +115,40 @@ def main():
         tree.update(f"{files[name][1]}  {name}\n".encode())
     size = sum(length for length, _ in files.values())
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("directories", "files", "input_bytes", "sha256_tree", "method", "trial",
-                     "archive_bytes", "pack_s", "unpack_s", "tar_pack_s", "tar_unpack_s", "sha256_archive"))
+    writer.writerow(
+        (
+            "directories",
+            "files",
+            "input_bytes",
+            "sha256_tree",
+            "method",
+            "trial",
+            "archive_bytes",
+            "pack_s",
+            "unpack_s",
+            "tar_pack_s",
+            "tar_unpack_s",
+            "sha256_archive",
+        )
+    )
     for trial in range(1, args.repeat + 1):
         for method in selected:
             with tempfile.TemporaryDirectory() as temp:
-                exe, mode = (args.baseline, "experimental") if method == "baseline" else (args.exe, method)
+                exe, mode = (
+                    (args.baseline, "experimental") if method == "baseline" else (args.exe, method)
+                )
                 row = compare(exe, mode, Path(temp), files)
-                writer.writerow((" ".join(map(str, args.dirs)), len(files), size, tree.hexdigest(), method, trial, *row))
+                writer.writerow(
+                    (
+                        " ".join(map(str, args.dirs)),
+                        len(files),
+                        size,
+                        tree.hexdigest(),
+                        method,
+                        trial,
+                        *row,
+                    )
+                )
                 sys.stdout.flush()
         selected.reverse()
 

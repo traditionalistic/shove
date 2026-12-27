@@ -39,8 +39,9 @@ struct History {
         return (8 * std::min(7u, rank >> 2) + std::min(7u, ranks[s] >> 3)) >> shift;
     }
     unsigned for_length(Byte s, unsigned r) const {
-        return (64 + 16 * std::min(3u, length >> 2) + 4 * std::min(3u, r)
-                + std::min(3u, lengths[s] >> 2)) >> shift;
+        return (64 + 16 * std::min(3u, length >> 2) + 4 * std::min(3u, r) +
+                std::min(3u, lengths[s] >> 2)) >>
+               shift;
     }
     void update(Byte s, unsigned r, unsigned l) {
         rank += r - (rank >> 3);
@@ -51,7 +52,6 @@ struct History {
 };
 
 // Large SHX1 blocks retain the leading fractional bit of both averages.
-// The transmitted ranks and lengths themselves are unchanged.
 struct FineHistory : History {
     using History::History;
     unsigned contexts() const { return 192; }
@@ -71,8 +71,8 @@ struct FineHistory : History {
         return 16 * std::min(7u, rank >> 3) + std::min(15u, ranks[s] >> 3);
     }
     unsigned for_length(Byte s, unsigned r) const {
-        return 128 + 16 * std::min(3u, length >> 3) + 4 * std::min(3u, r)
-               + std::min(3u, lengths[s] >> 3);
+        return 128 + 16 * std::min(3u, length >> 3) + 4 * std::min(3u, r) +
+               std::min(3u, lengths[s] >> 3);
     }
 };
 
@@ -167,7 +167,8 @@ inline void backwards(View column, Visit visit) {
         }
     }
 #endif
-    for (; i; --i) if (column[i] != column[i - 1]) visit(i);
+    for (; i; --i)
+        if (column[i] != column[i - 1]) visit(i);
     visit(0);
 }
 
@@ -233,7 +234,7 @@ inline ans::Streams partition(View column, Striped& history, Bytes& out, bool re
         cost.push_back(end + changes * step * 16);
     }
     unsigned runs = changes * step;
-    history.shift = runs < 40000 ? 2 : runs < 250000 ? 1 : 0;
+    history.shift = (runs < 40000) + (runs < 250000);
     ans::Streams parts{size, std::min(6u, 1 + runs / 85000)};
     out.push_back(Byte(parts.count | (history.shift << 4) | (reverse ? Striped::reversed : 0)));
     for (unsigned i = 1; i < parts.count; ++i) {
@@ -270,23 +271,19 @@ inline Bytes encode(View input, unsigned budget = 1, bool reverse = false) {
     auto storage = std::make_unique_for_overwrite<std::int32_t[]>(2 * workspace_size(size));
     int status;
 #ifdef LIBSAIS_OPENMP
-    // With several blocks already sorting at once, small teams mainly
-    // add synchronization and compete for memory bandwidth.
+    // Small OpenMP teams compete with concurrent block sorts for bandwidth.
     if (budget >= 4 && size >= (512u << 10))
         status = libsais_bwt_aux_omp(input.data(), column.data(), storage.get(), size, 0, nullptr,
                                      interval, starts.data(), std::min(budget, parallel::limit));
     else
 #endif
-        status = libsais_bwt_aux(input.data(), column.data(), storage.get(), size, 0, nullptr,
-                                 interval, starts.data());
+        status = libsais_bwt_aux(input.data(), column.data(), storage.get(), size, 0, nullptr, interval,
+                                 starts.data());
     if (status != 0) throw std::runtime_error("block sorting failed");
 
     Bytes out;
     out.reserve(size / 2);
-    for (auto p : starts) {
-        ans::put16(out, p);
-        out.push_back(Byte(p >> 16));
-    }
+    for (auto start : starts) ans::put24(out, start);
     if constexpr (std::is_same_v<Model, Striped>) {
         auto parts = partition(column, history, out, reverse);
         auto slice = [&](unsigned i) { return View(column).subspan(parts.begin(i), parts.length(i)); };
@@ -297,7 +294,9 @@ inline Bytes encode(View input, unsigned budget = 1, bool reverse = false) {
             return work;
         };
         parts.encode(out, history.layout(), budget, allocate,
-            [&](unsigned i, ans::Encoder& coder, Bytes& stream) { tokenize(slice(i), history, coder, stream); });
+                     [&](unsigned i, ans::Encoder& coder, Bytes& stream) {
+                         tokenize(slice(i), history, coder, stream);
+                     });
     } else {
         ans::Encoder coder(history.contexts(), std::span(storage.get(), slots(column)));
         tokenize(column, history, coder, out);
@@ -311,8 +310,8 @@ inline Bytes encode(View input, unsigned budget = 1, bool reverse = false) {
 using Counts = std::array<unsigned, 256>;
 constexpr unsigned padding = 128;
 
-inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts,
-                     std::span<Counts> counts, const ans::Streams& parts, unsigned budget) {
+inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts, std::span<Counts> counts,
+                     const ans::Streams& parts, unsigned budget) {
     unsigned n = column.size(), hole = starts.front();
     // All rows of a symbol are consecutive, in column order. Convert each
     // slice's counts into the starting row for each symbol in that slice.
@@ -339,8 +338,7 @@ inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts,
                     auto s = Byte(w);
                     auto row = offset[s];
                     offset[s] += 8;
-                    for (unsigned j = 0; j < 8; ++j)
-                        links[i + skip + j] = ((row + j) << 8) | s;
+                    for (unsigned j = 0; j < 8; ++j) links[i + skip + j] = ((row + j) << 8) | s;
                 } else {
                     for (unsigned j = 0; j < 8; ++j) {
                         auto s = column[i + j];
@@ -366,8 +364,7 @@ inline Bytes inverse(Bytes column, const std::vector<unsigned>& starts,
     parallel::run(workers, [&](unsigned id) {
         unsigned first = chains * id / workers, last = chains * (id + 1) / workers;
         unsigned cursor[block_size / interval];
-        for (unsigned j = first; j < last; ++j)
-            cursor[j] = j + 1 == chains ? 0 : starts[j + 1];
+        for (unsigned j = first; j < last; ++j) cursor[j] = j + 1 == chains ? 0 : starts[j + 1];
         // Only the last chain can be shorter than an interval.
         auto walk = [&](unsigned high, unsigned low, unsigned stop) {
             while (high > low) {
@@ -461,8 +458,7 @@ inline void expand(ans::Reader in, std::span<Byte> column, Counts& offset, Model
                     std::memmove(p, p + 1, 16);
                 }
             }
-            for (; j < q / 8; ++j)
-                queue[j] = (queue[j] >> 8) | (queue[j + 1] << 56);
+            for (; j < q / 8; ++j) queue[j] = (queue[j] >> 8) | (queue[j + 1] << 56);
             queue[q / 8] = last;
         }
     }
@@ -476,8 +472,7 @@ inline Bytes decode(View input, std::size_t size, unsigned budget = 1) {
     ans::Reader in{input};
     std::vector<unsigned> starts((size + interval - 1) / interval);
     for (auto& p : starts) {
-        p = in.word();
-        p |= unsigned(in.byte()) << 16;
+        p = in.read24();
         require(p && p <= size);
     }
     Bytes column;
@@ -498,10 +493,10 @@ inline Bytes decode(View input, std::size_t size, unsigned budget = 1) {
         }
         std::vector<Counts> counts(parts.count);
         parts.decode(in, history.layout(), budget,
-            [&](unsigned i, ans::Reader stream, const ans::DecodeTable& tables) {
-                auto dst = std::span(column).subspan(parts.begin(i), parts.length(i));
-                expand(stream, dst, counts[i], history, &tables);
-            });
+                     [&](unsigned i, ans::Reader stream, const ans::DecodeTable& tables) {
+                         auto dst = std::span(column).subspan(parts.begin(i), parts.length(i));
+                         expand(stream, dst, counts[i], history, &tables);
+                     });
         auto out = inverse(std::move(column), starts, counts, parts, budget);
         if (info & Striped::reversed) std::reverse(out.begin(), out.end());
         return out;

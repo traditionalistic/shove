@@ -18,15 +18,15 @@ inline void transform(std::span<Byte> data, unsigned filter, bool inverse) {
         for (unsigned i = 0; i + 4 < data.size(); ++i) {
             if ((data[i] & 0xfe) != 0xe8) continue;
             if (data[i + 4] == 0 || data[i + 4] == 255) {
-                unsigned v = data[i + 1] | (data[i + 2] << 8) | (data[i + 3] << 16)
-                             | ((data[i + 4] & 1u) << 24);
+                unsigned v =
+                    data[i + 1] | (data[i + 2] << 8) | (data[i + 3] << 16) | ((data[i + 4] & 1u) << 24);
                 v = inverse ? v - (i + 5) : v + (i + 5);
                 data[i + 1] = Byte(v);
                 data[i + 2] = Byte(v >> 8);
                 data[i + 3] = Byte(v >> 16);
                 data[i + 4] = Byte(-((v >> 24) & 1));
             }
-            i += 4;  // Both directions skip the operand even if left untouched.
+            i += 4; // Skip the operand even if it was left unchanged.
         }
     } else if (filter <= max_period) {
         if (inverse) {
@@ -40,16 +40,17 @@ inline void transform(std::span<Byte> data, unsigned filter, bool inverse) {
         unsigned k = 0;
         for (unsigned col = 0; col < period; ++col) {
             for (unsigned i = col; i < data.size(); i += period) {
-                if (inverse) tmp[i] = data[k++];
-                else tmp[k++] = data[i];
+                if (inverse)
+                    tmp[i] = data[k++];
+                else
+                    tmp[k++] = data[i];
             }
         }
         std::copy(tmp.begin(), tmp.end(), data.begin());
     }
 }
 
-// Distribute probes across the block. A single table in an archive of mixed
-// data must not decide how to lay out the entire block.
+// Sample three regions so a single table cannot dominate a mixed block.
 inline Bytes probe(View data, unsigned limit = tile_size) {
     auto part = std::min<std::size_t>(limit, data.size() / 3) & ~std::size_t{3};
     Bytes sample;
@@ -62,8 +63,7 @@ inline Bytes probe(View data, unsigned limit = tile_size) {
     return sample;
 }
 
-// Reversing the input lets BWT group symbols by preceding bytes. Test both
-// directions on small samples of binary records, where byte order matters most.
+// Reversing the input lets BWT group symbols by preceding bytes.
 inline bool prefer_reverse(View data) {
     auto sample = probe(data, 4096);
     unsigned zeros = 0, controls = 0;
@@ -107,25 +107,7 @@ inline std::size_t estimate(View data) {
     return bits;
 }
 
-inline unsigned choose(View sample, bool local) {
-    if (!local) {
-        unsigned branches = 0, other = 0;
-        for (unsigned i = 0; i + 4 < sample.size(); ++i) {
-            if ((sample[i] & 0xfe) != 0xe8) continue;
-            if (sample[i + 4] == 0 || sample[i + 4] == 255) ++branches;
-            else ++other;
-            i += 4;
-        }
-        if (branches > sample.size() / 200 && branches > other) return 1;
-        auto candidate = candidate_filter(sample);
-        if (candidate >= decimals) {
-            Bytes trial(sample.begin(), sample.end());
-            filter_decimals(trial, candidate - decimals + 1, false);
-            if (sorted::encode(trial).size() < sorted::encode(sample).size())
-                return decimal_filter + candidate - decimals;
-        }
-    }
-
+inline unsigned find_period(View sample, bool local) {
     unsigned limit = local ? 64 : max_period;
     unsigned windows = local ? 1 : 3;
     unsigned count = 2048 * windows;
@@ -139,9 +121,9 @@ inline unsigned choose(View sample, bool local) {
             // At most 32 hits per lane. Byte counters let the compiler
             // vectorize the comparisons and widen only for the final sum.
             std::array<Byte, 64> lanes{};
-            for (unsigned i = 0; i < 2048; i += lanes.size())
-                for (unsigned j = 0; j < lanes.size(); ++j)
-                    lanes[j] += p[i + j] == (p - d)[i + j];
+            for (unsigned i = 0; i < 2048; i += lanes.size()) {
+                for (unsigned j = 0; j < lanes.size(); ++j) lanes[j] += p[i + j] == (p - d)[i + j];
+            }
             for (auto hits : lanes) equal += hits;
         }
         return equal;
@@ -155,6 +137,31 @@ inline unsigned choose(View sample, bool local) {
             period = d;
         }
     }
+    return period;
+}
+
+inline unsigned choose(View sample, bool local) {
+    if (!local) {
+        unsigned branches = 0, other = 0;
+        for (unsigned i = 0; i + 4 < sample.size(); ++i) {
+            if ((sample[i] & 0xfe) != 0xe8) continue;
+            if (sample[i + 4] == 0 || sample[i + 4] == 255)
+                ++branches;
+            else
+                ++other;
+            i += 4;
+        }
+        if (branches > sample.size() / 200 && branches > other) return 1;
+        auto candidate = candidate_filter(sample);
+        if (candidate >= decimals) {
+            Bytes trial(sample.begin(), sample.end());
+            filter_decimals(trial, candidate - decimals + 1, false);
+            if (sorted::encode(trial).size() < sorted::encode(sample).size())
+                return decimal_filter + candidate - decimals;
+        }
+    }
+
+    auto period = find_period(sample, local);
     if (!period) return 0;
 
     // Long runs of aligned spaces can look like records. Check real coding cost.
@@ -201,8 +208,7 @@ inline bool repeated(View data) {
         auto& prior = seen[(key * 0x9e3779b9u) >> 18];
         return std::exchange(prior, key) == key && ++hits >= 2 + data.size() / 65536;
     };
-    // A word without a zero byte cannot contain a candidate. The final
-    // candidate in a word must still have eight readable bytes after it starts.
+    // Even the last candidate in the word needs eight readable bytes.
     unsigned i = 0;
     for (; i + 15 <= data.size(); i += 8) {
         auto x = word(&data[i]);
@@ -212,13 +218,13 @@ inline bool repeated(View data) {
             mask &= mask - 1;
         }
     }
-    for (; i + 8 <= data.size(); ++i) if (probe(i)) return true;
+    for (; i + 8 <= data.size(); ++i) {
+        if (probe(i)) return true;
+    }
     return false;
 }
 
-template<class Model = sorted::History>
-inline Block pack(Bytes data, unsigned budget = 1) {
-    if (data.size() <= 12) return {raw, std::move(data)};
+inline Bytes encode_periodic(View data) {
     for (unsigned d = 1; d <= std::min<std::size_t>(max_period, data.size() / 2); ++d) {
         if (d + 8 > data.size() || word(data.data()) != word(data.data() + d)) continue;
         if (!std::memcmp(data.data(), data.data() + d, data.size() - d)) {
@@ -227,10 +233,18 @@ inline Block pack(Bytes data, unsigned budget = 1) {
             out.insert(out.end(), data.begin(), data.begin() + d);
             write_int(out, 2 * (data.size() - d - 1) + 1);
             write_int(out, 8 * d);
-            return {copies, std::move(out)};
+            return out;
         }
         break;
     }
+    return {};
+}
+
+template<class Model = sorted::History>
+inline Block pack(Bytes data, unsigned budget = 1) {
+    if (data.size() <= 12) return {raw, std::move(data)};
+    auto periodic = encode_periodic(data);
+    if (!periodic.empty()) return {copies, std::move(periodic)};
     if (data.size() < 4096 || noisy(data)) {
         if (!repeated(data)) return {raw, std::move(data)};
         auto encoded = copy_encode(data);
@@ -275,7 +289,8 @@ template<class Model = sorted::History>
 inline Bytes unpack(Block block, std::size_t size, unsigned workers = 1) {
     if (block.mode == raw) return std::move(block.data);
     if (block.mode == copies) return copy_decode(block.data, size);
-    if (block.mode == samples) return numeric::decode<std::is_same_v<Model, sorted::Striped>>(block.data, size, workers);
+    if (block.mode == samples)
+        return numeric::decode<std::is_same_v<Model, sorted::Striped>>(block.data, size, workers);
     if (block.mode != runs) throw std::runtime_error("unknown fast block mode");
     View data = block.data;
     ans::require(data.size() >= 2);

@@ -10,7 +10,8 @@ inline Byte reference(View base, std::size_t pos, std::int64_t shift) {
     return bit_byte(base, bit);
 }
 
-inline void apply_xor(std::span<Byte> data, View base, std::size_t start, std::size_t end, std::int64_t shift) {
+inline void apply_xor(std::span<Byte> data, View base, std::size_t start, std::size_t end,
+                      std::int64_t shift) {
     for (auto i = start; i < end; ++i) data[i] ^= reference(base, i, shift);
 }
 

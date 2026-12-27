@@ -55,10 +55,11 @@ void measure(unsigned n) {
             halfband::Predictor filter(bytes, 6);
             parallel::run(workers, [&](unsigned id) {
                 unsigned begin = n * id / workers, end = n * (id + 1) / workers;
-                if (batched)
+                if (batched) {
                     filter.for_each(begin, end, [&](unsigned i, int value) { result[i] = value; });
-                else
+                } else {
                     for (unsigned i = begin; i < end; ++i) result[i] = filter(i);
+                }
             });
         });
     };
@@ -68,9 +69,11 @@ void measure(unsigned n) {
         std::printf("%u,%u,%.4f,%.4f,%.4f,%.4f,", n, trial, one, four, batch, multi);
 #if defined(SHOVE_METAL)
         double gpu = timed([&] {
-            bool ok = halfband::metal(bytes, [] {}, [&](std::span<const int> output) {
-                std::copy(output.begin(), output.end(), result.begin());
-            });
+            bool ok = halfband::metal(
+                bytes, [] {},
+                [&](std::span<const int> output) {
+                    std::copy(output.begin(), output.end(), result.begin());
+                });
             if (!ok) throw std::runtime_error("Metal unavailable");
         });
         std::printf("%.4f", gpu);

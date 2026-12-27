@@ -14,9 +14,7 @@ constexpr unsigned frame_size = 256u << 20;
 constexpr Byte frame = 6;
 
 inline Block pack_part(Bytes data, parallel::Budget budget, unsigned prefix = 0) {
-    // Removing a second revision can leave a short, repetitive edit log
-    // after an incompressible original. Index just those edits and reuse
-    // the normal copy stream, with one literal run for the original.
+    // A long literal prefix can leave a short, repetitive edit log. Index only the edits.
     if (prefix >= data.size() * 3 / 4 && prefix + 64 <= data.size() &&
         noisy(View(data).first(prefix)) && !fast::repeated(View(data).first(prefix))) {
         auto edits = copy_encode(View(data).subspan(prefix));
@@ -76,7 +74,8 @@ inline Block pack(Bytes data, parallel::Budget budget, std::vector<repeats::Matc
     parts.run(budget, [&](unsigned i, parallel::Budget part) {
         auto pos = i * parts.step;
         auto first = data.begin() + pos;
-        blocks[i] = pack_part(Bytes(first, first + parts.length(i)), part, prefix > pos ? prefix - pos : 0);
+        blocks[i] =
+            pack_part(Bytes(first, first + parts.length(i)), part, prefix > pos ? prefix - pos : 0);
     });
 
     Bytes header;
@@ -127,7 +126,6 @@ inline DecodedFrame unpack_frame(View in, unsigned size, parallel::Budget budget
         in = in.subspan(count);
     }
     Parts parts{unsigned(n)};
-    // Keep offsets into the frame so a large raw part goes straight to its destination.
     struct Part {
         Byte mode;
         unsigned offset, length;
@@ -145,15 +143,17 @@ inline DecodedFrame unpack_frame(View in, unsigned size, parallel::Budget budget
         total += stored;
     }
     require(total == in.size());
-    // All raw parts already form the literal stream in the input.
+    // An all-raw literal stream can borrow the packed block.
     if (total == n && !commands.empty()) return {commands, in, {}};
     Bytes literals(parts.size);
     parts.run(budget, [&](unsigned i, parallel::Budget part) {
         auto [mode, offset, length] = blocks[i];
         auto src = in.subspan(offset, length);
         auto dst = std::span<Byte>(literals).subspan(i * parts.step, parts.length(i));
-        if (mode == raw) std::copy(src.begin(), src.end(), dst.begin());
-        else if (mode == copies) copy_decode(src, dst);
+        if (mode == raw)
+            std::copy(src.begin(), src.end(), dst.begin());
+        else if (mode == copies)
+            copy_decode(src, dst);
         else {
             auto bytes = unpack_part({mode, Bytes(src.begin(), src.end())}, parts.length(i), part);
             std::copy(bytes.begin(), bytes.end(), dst.begin());

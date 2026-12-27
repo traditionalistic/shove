@@ -14,6 +14,7 @@
 namespace shove {
 
 using protection::Password;
+using Magic = std::array<Byte, 4>;
 
 [[noreturn]] inline void io_error(const char* what) {
     throw std::system_error(errno, std::generic_category(), what);
@@ -102,7 +103,6 @@ public:
         size = length;
     }
 
-    // Only the encoder samples an uncompressed input out of order.
     void seek(std::uint64_t pos) {
 #ifdef SHOVE_PASSWORDS
         if (reader) throw std::logic_error("cannot seek in an encrypted stream");
@@ -118,8 +118,8 @@ public:
             throw std::runtime_error("short read or truncated input");
     }
 
-    std::array<Byte, 4> read_magic(Password password) {
-        std::array<Byte, 4> header;
+    Magic read_magic(Password password) {
+        Magic header;
         read(header);
         if (header == protection::magic) {
 #ifdef SHOVE_PASSWORDS

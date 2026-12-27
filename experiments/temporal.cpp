@@ -33,10 +33,12 @@ Bytes motion_vectors(View src, View ref, int width, int height) {
             };
             test(0, 0);
             for (int step : {4, 2, 1}) {
-                int a = dx, b = dy;
-                for (int i : {-step, 0, step})
-                    for (int j : {-step, 0, step})
-                        if (i || j) test(a + i, b + j);
+                int center_x = dx, center_y = dy;
+                for (int i : {-step, 0, step}) {
+                    for (int j : {-step, 0, step}) {
+                        if (i || j) test(center_x + i, center_y + j);
+                    }
+                }
             }
             int samples = ((w + 3) / 4) * ((h + 3) / 4);
             vectors.push_back(best < 10 * samples ? 1 + (dy + 7) * 15 + dx + 7 : 0);
