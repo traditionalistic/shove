@@ -1,5 +1,5 @@
 #pragma once
-#include "ans.hpp"
+#include "streams.hpp"
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -100,23 +100,36 @@ struct Fit {
     }
 };
 
-template <Mode mode> Model fit(const int16_t* p, std::size_t n, int w) {
-    std::vector<Fit> models(contexts);
-    for (std::size_t i = 0; i < n; i += mode != signal ? 53 : 19) {
-        Row v;
-        unsigned ctx = features<mode>(p + i, w, v);
-        if constexpr (mode == signal) ctx += (i & 1) * 16;
-        models[ctx].add(v, int16_t(p[i] - p[std::ptrdiff_t(i) - (mode != signal ? 1 : 2)]),
-                        mode != signal ? 3 : 16);
-    }
+template <Mode mode>
+Model fit(const int16_t* p, std::size_t n, int w, const ans::Streams& parts = {1, 1}, unsigned budget = 1) {
+    std::vector<std::array<Fit, contexts>> fits(parts.count);
+    // The same sample order and reduction order for every thread count.
+    parallel::for_each(parts.count, budget, [&](unsigned id) {
+        auto& models = fits[id];
+        constexpr unsigned step = mode != signal ? 53 : 19;
+        for (std::size_t i = id * step; i < n; i += parts.count * step) {
+            Row v;
+            unsigned ctx = features<mode>(p + i, w, v);
+            if constexpr (mode == signal) ctx += (i & 1) * 16;
+            models[ctx].add(v, int16_t(p[i] - p[std::ptrdiff_t(i) - (mode != signal ? 1 : 2)]),
+                            mode != signal ? 3 : 16);
+        }
+    });
+    auto& models = fits.front();
+    for (unsigned k = 1; k < parts.count; ++k)
+        for (unsigned c = 0; c < contexts; ++c)
+            for (unsigned i = 0; i < taps; ++i)
+                for (unsigned j = i; j <= taps; ++j)
+                    models[c].a[i][j] += fits[k][c].a[i][j];
     Model m;
     for (unsigned j = 0; j < contexts; ++j)
         m[j] = models[j].solve();
     return m;
 }
 
-template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w, const Model& m, Coder& coder) {
-    // Estimate the error scale from the same parity and the preceding row.
+template <Mode mode, bool split, class Coder>
+void process(int16_t* p, std::size_t n, int w, const Model& m, Coder& coder) {
+    // Estimate the error scale from recent samples and the preceding row.
     unsigned energy[2]{};
     std::vector<unsigned> row(mode == signal ? 0 : w);
     unsigned col = 0;
@@ -128,11 +141,15 @@ template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w,
         for (unsigned j = 0; j < taps; ++j)
             z += int(v[j]) * m[ctx][j];
         int pred = p[mode != signal ? -1 : -2] + ((z + 256) >> 9);
-        unsigned& q = energy[i & 1];
+        unsigned& q = energy[split && mode != signal ? 0 : i & 1];
         // At width two the preceding row already lives in energy[i & 1].
         unsigned h = std::bit_width(q + (mode == signal ? q : row[col]));
         unsigned ec =
             mode == intensity ? (ctx & 15) + 16 * (h >= 9) : (ctx & 16) + std::min(15u, (h + (ctx & 15)) / 2);
+        if constexpr (split && mode == texture)
+            ec = 2 * (ctx & 16) + std::min(31u, h + (ctx & 15));
+        if constexpr (split && mode == intensity)
+            ec = (ctx & 15) + 16 * (std::clamp(h, 6u, 9u) - 6);
         int error;
         if constexpr (std::is_same_v<Coder, ans::Encoder>) {
             error = int16_t(*p - pred);
@@ -142,7 +159,8 @@ template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w,
             error = (folded >> 1) ^ -(folded & 1);
             *p = int16_t(pred + error);
         }
-        q = q - (q + 3) / 4 + std::abs(error);
+        if constexpr (split && mode != signal) q = (q >> 1) + std::abs(error);
+        else q = q - (q + 3) / 4 + std::abs(error);
         if constexpr (mode != signal) {
             row[col] = q;
             if (++col == unsigned(w)) col = 0;
@@ -150,7 +168,22 @@ template <Mode mode, class Coder> void process(int16_t* p, std::size_t n, int w,
     }
 }
 
-inline Bytes encode(View src) {
+template<bool split, class Coder>
+inline void dispatch(int16_t* p, unsigned n, int w, bool bright, const Model& m, Coder& coder) {
+    if (bright) process<intensity, split>(p, n, w, m, coder);
+    else if (w > 2) process<texture, split>(p, n, w, m, coder);
+    else process<signal, split>(p, n, w, m, coder);
+}
+
+// Use sample pairs to keep both channels in phase at slice boundaries.
+struct Stripes : ans::Streams {
+    Stripes(unsigned n, bool bright) : Streams{n / 2, bright ? 4u : 6u} {}
+    unsigned start(unsigned i) const { return 2 * begin(i); }
+    unsigned samples(unsigned i, unsigned n) const { return 2 * length(i) + (i + 1 == count && n % 2); }
+};
+
+template<bool split = false>
+inline Bytes encode(View src, unsigned budget = 1) {
     Bytes out;
     out.reserve(src.size() / 2);
     std::size_t n = src.size() / 2;
@@ -166,19 +199,35 @@ inline Bytes encode(View src) {
     bool bright = w > 2 && high > int(n / 1994);
     put16(out, w + 32768 * bright);
     if (src.size() & 1) out.push_back(src.back());
-    auto m = bright ? fit<intensity>(p, n, w) : w > 2 ? fit<texture>(p, n, w) : fit<signal>(p, n, w);
+    ans::Streams jobs{1, 1};
+    if constexpr (split) jobs = Stripes(n, bright);
+    auto m = bright ? fit<intensity>(p, n, w, jobs, budget)
+                    : w > 2 ? fit<texture>(p, n, w, jobs, budget) : fit<signal>(p, n, w, jobs, budget);
     for (auto& row : m)
         for (int16_t a : row)
             put16(out, a);
-    ans::Encoder coder(contexts, n);
-    if (bright) process<intensity>(p, n, w, m, coder);
-    else if (w > 2) process<texture>(p, n, w, m, coder);
-    else process<signal>(p, n, w, m, coder);
-    coder.finish(out);
+    if constexpr (split) {
+        Stripes stripes(n, bright);
+        auto storage = std::make_unique_for_overwrite<std::int32_t[]>(n);
+        stripes.encode(out, {2 * contexts}, budget,
+            [&](unsigned i) { return std::span(storage.get() + stripes.start(i), stripes.samples(i, n)); },
+            [&](unsigned i, ans::Encoder& coder, Bytes&) {
+                auto count = stripes.samples(i, n);
+                std::vector<int16_t> local(padding + count);
+                auto start = local.data() + padding;
+                std::copy_n(p + stripes.start(i), count, start);
+                dispatch<true>(start, count, w, bright, m, coder);
+            });
+    } else {
+        ans::Encoder coder(contexts, n);
+        dispatch<false>(p, n, w, bright, m, coder);
+        coder.finish(out);
+    }
     return out;
 }
 
-inline Bytes decode(View src, std::size_t size) {
+template<bool split = false>
+inline Bytes decode(View src, std::size_t size, unsigned budget = 1) {
     ans::Reader in{src};
     unsigned w = in.word();
     bool bright = w >> 15;
@@ -192,17 +241,27 @@ inline Bytes decode(View src, std::size_t size) {
             a = int16_t(in.word());
             require(std::abs(a) <= coeff_limit);
         }
-    ans::Decoder coder(in, contexts);
-    std::size_t n = size / 2;
-    std::vector<int16_t> buf(n + padding);
-    auto p = buf.data() + padding;
-    if (bright) process<intensity>(p, n, w, m, coder);
-    else if (w > 2) process<texture>(p, n, w, m, coder);
-    else process<signal>(p, n, w, m, coder);
-    coder.finish();
-    for (std::size_t i = 0; i < n; ++i) {
-        out[2 * i] = Byte(p[i]);
-        out[2 * i + 1] = Byte(p[i] >> 8);
+    auto n = unsigned(size / 2);
+    auto restore = [&](unsigned first, unsigned count, ans::Decoder& coder) {
+        std::vector<int16_t> buf(count + padding);
+        auto p = buf.data() + padding;
+        dispatch<split>(p, count, w, bright, m, coder);
+        coder.finish();
+        for (unsigned i = 0; i < count; ++i) {
+            out[2 * (first + i)] = Byte(p[i]);
+            out[2 * (first + i) + 1] = Byte(p[i] >> 8);
+        }
+    };
+    if constexpr (split) {
+        Stripes stripes(n, bright);
+        stripes.decode(in, {2 * contexts}, budget,
+            [&](unsigned i, ans::Reader stream, const ans::DecodeTable& tables) {
+                ans::Decoder coder(stream, tables);
+                restore(stripes.start(i), stripes.samples(i, n), coder);
+            });
+    } else {
+        ans::Decoder coder(in, contexts);
+        restore(0, n, coder);
     }
     return out;
 }

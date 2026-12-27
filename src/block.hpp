@@ -3,6 +3,8 @@
 #include "delta.hpp"
 #include "filters.hpp"
 
+#include <future>
+
 namespace shove {
 
 constexpr Byte raw = 0;
@@ -29,13 +31,32 @@ inline bool noisy(View input) {
     if (input.size() < 4096) return false;
     Histogram bytes{}, differences{};
     Byte previous = 0;
-    for (auto byte : input) {
-        ++bytes[byte];
-        ++differences[Byte(byte - previous)];
-        previous = byte;
-    }
+    auto scan = [&](View part) {
+        for (auto byte : part) {
+            ++bytes[byte];
+            ++differences[Byte(byte - previous)];
+            previous = byte;
+        }
+    };
     // Uniform bytes have N(N-1)/256 expected ordered pairs of equal values.
-    auto limit = std::uint64_t(input.size()) * (input.size() - 1) * 102 / 25600;
+    std::uint64_t n = input.size();
+    auto limit = n * (n - 1) * 102 / 25600;
+    if (n >= 65536) {
+        // Sum of squared deviations from N/256 is collisions + N - N²/256.
+        // Overfull bins can only grow, so this rejection is exact.
+        auto overfull = [&](const Histogram& bins) {
+            auto mean = (n + 255) / 256;
+            std::uint64_t excess = 0;
+            for (auto c : bins) {
+                if (c > mean) excess += (c - mean) * (c - mean);
+            }
+            return excess + n * n / 256 >= limit + n;
+        };
+        scan(input.first(n / 4));
+        if (overfull(bytes) || overfull(differences)) return false;
+        input = input.subspan(n / 4);
+    }
+    scan(input);
     return collisions(bytes) < limit && collisions(differences) < limit;
 }
 
@@ -82,7 +103,7 @@ inline Byte candidate_filter(View data) {
     return raw;
 }
 
-inline Block pack_block(Bytes data, View base) {
+inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
     if (base.size() >= data.size() && std::equal(data.begin(), data.end(), base.begin()))
         return {difference, {}};
 
@@ -107,15 +128,21 @@ inline Block pack_block(Bytes data, View base) {
         }
     }
     if (data.size() > 4 && !noisy(data)) {
-        consider(predictive, compress(data, limit()));
         Byte filter = candidate_filter(data);
-        if (filter >= decimals) {
+        auto filtered = [&](std::size_t cutoff) {
+            if (filter < decimals)
+                return compress(filter_words(data, filter - words + 1, false), cutoff);
             auto transformed = data;
             filter_decimals(transformed, filter - decimals + 1, false);
-            consider(filter, compress(transformed, limit()));
-        } else if (filter >= words) {
-            consider(filter, compress(filter_words(data, filter - words + 1, false), limit()));
-        }
+            return compress(transformed, cutoff);
+        };
+        // A single block can use the second worker to test its filter.
+        // Always compare in the same order, including ties.
+        std::future<Bytes> trial;
+        if (filter != raw && budget > 1 && data.size() >= 65536)
+            trial = std::async(std::launch::async, filtered, limit());
+        consider(predictive, compress(data, limit()));
+        if (filter != raw) consider(filter, trial.valid() ? trial.get() : filtered(limit()));
     }
     if (best.mode == raw) best.data = std::move(data);
     return best;

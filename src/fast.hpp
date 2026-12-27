@@ -50,8 +50,8 @@ inline void transform(std::span<Byte> data, unsigned filter, bool inverse) {
 
 // Distribute probes across the block. A single table in an archive of mixed
 // data must not decide how to lay out the entire block.
-inline Bytes probe(View data) {
-    auto part = std::min<std::size_t>(tile_size, data.size() / 3) & ~std::size_t{3};
+inline Bytes probe(View data, unsigned limit = tile_size) {
+    auto part = std::min<std::size_t>(limit, data.size() / 3) & ~std::size_t{3};
     Bytes sample;
     sample.reserve(3 * part);
     for (unsigned i : {1u, 3u, 5u}) {
@@ -60,6 +60,21 @@ inline Bytes probe(View data) {
         sample.insert(sample.end(), slice.begin(), slice.end());
     }
     return sample;
+}
+
+// Reversing the input lets BWT group symbols by preceding bytes. Test both
+// directions on small samples of binary records, where byte order matters most.
+inline bool prefer_reverse(View data) {
+    auto sample = probe(data, 4096);
+    unsigned zeros = 0, controls = 0;
+    for (Byte b : sample) {
+        zeros += b == 0;
+        controls += (b > 0 && b < 9) || (b > 13 && b < 32);
+    }
+    if (std::min(zeros, controls) <= sample.size() / 32) return false;
+    auto forward = sorted::encode(sample).size();
+    std::reverse(sample.begin(), sample.end());
+    return sorted::encode(sample).size() < forward;
 }
 
 inline bool signal(View sample) {
@@ -121,7 +136,13 @@ inline unsigned choose(View sample, bool local) {
         unsigned equal = 0;
         for (unsigned k = 0; k < windows; ++k) {
             auto p = points[k];
-            for (unsigned i = 0; i < 2048; ++i) equal += p[i] == (p - d)[i];
+            // At most 32 hits per lane. Byte counters let the compiler
+            // vectorize the comparisons and widen only for the final sum.
+            std::array<Byte, 64> lanes{};
+            for (unsigned i = 0; i < 2048; i += lanes.size())
+                for (unsigned j = 0; j < lanes.size(); ++j)
+                    lanes[j] += p[i + j] == (p - d)[i + j];
+            for (auto hits : lanes) equal += hits;
         }
         return equal;
     };
@@ -171,19 +192,32 @@ inline bool repeated(View data) {
     if (data.size() < tile_size) return true;
     std::array<std::uint32_t, 16384> seen{};
     unsigned hits = 0;
-    for (unsigned i = 0; i + 8 <= data.size(); ++i) {
-        if (data[i] || (i && !data[i - 1])) continue;
+    auto probe = [&](unsigned i) {
+        if (data[i] || (i && !data[i - 1])) return false;
         auto x = word(&data[i]);
         auto zeros = std::countr_zero(x);
-        if (zeros > 23) continue;
+        if (zeros > 23) return false;
         auto key = std::uint32_t(x >> zeros);
         auto& prior = seen[(key * 0x9e3779b9u) >> 18];
-        if (std::exchange(prior, key) == key && ++hits >= 2 + data.size() / 65536) return true;
+        return std::exchange(prior, key) == key && ++hits >= 2 + data.size() / 65536;
+    };
+    // A word without a zero byte cannot contain a candidate. The final
+    // candidate in a word must still have eight readable bytes after it starts.
+    unsigned i = 0;
+    for (; i + 15 <= data.size(); i += 8) {
+        auto x = word(&data[i]);
+        auto mask = (x - sorted::ones) & ~x & (128 * sorted::ones);
+        while (mask) {
+            if (probe(i + std::countr_zero(mask) / 8)) return true;
+            mask &= mask - 1;
+        }
     }
+    for (; i + 8 <= data.size(); ++i) if (probe(i)) return true;
     return false;
 }
 
-inline Block pack(Bytes data) {
+template<class Model = sorted::History>
+inline Block pack(Bytes data, unsigned budget = 1) {
     if (data.size() <= 12) return {raw, std::move(data)};
     for (unsigned d = 1; d <= std::min<std::size_t>(max_period, data.size() / 2); ++d) {
         if (d + 8 > data.size() || word(data.data()) != word(data.data() + d)) continue;
@@ -209,22 +243,25 @@ inline Block pack(Bytes data) {
     // Tables of small integers can look like a waveform but sort much better.
     if (!sample.empty() && signal(sample) &&
         numeric::encode(sample).size() < sorted::encode(sample).size()) {
-        auto encoded = numeric::encode(data);
+        auto encoded = numeric::encode<std::is_same_v<Model, sorted::Striped>>(data, budget);
         if (encoded.size() < data.size()) return {samples, std::move(encoded)};
         return {raw, std::move(data)};
     }
     auto filter = sample.empty() ? 0 : choose(sample, false);
     Bytes map;
     if (!filter && data.size() >= 2 * tile_size) {
-        for (unsigned i = 0; i + tile_size <= data.size(); i += tile_size) {
-            auto f = choose(View(data).subspan(i, tile_size), true);
-            map.push_back(Byte(f > max_period ? 128 + f - max_period : f));
-            if (f) filter = tiled;
-        }
+        unsigned tiles = data.size() / tile_size;
+        map.resize(tiles);
+        parallel::for_each(tiles, budget, [&](unsigned i) {
+            auto f = choose(View(data).subspan(i * tile_size, tile_size), true);
+            map[i] = Byte(f > max_period ? 128 + f - max_period : f);
+        });
+        if (std::any_of(map.begin(), map.end(), [](Byte f) { return f != 0; })) filter = tiled;
         if (!filter) map.clear();
     }
     apply(data, filter, map, false);
-    auto encoded = sorted::encode(data);
+    bool reverse = std::is_same_v<Model, sorted::Striped> && prefer_reverse(data);
+    auto encoded = sorted::encode<Model>(data, budget, reverse);
     if (encoded.size() + map.size() + 2 < data.size()) {
         encoded.insert(encoded.end(), map.begin(), map.end());
         ans::put16(encoded, filter);
@@ -234,10 +271,11 @@ inline Block pack(Bytes data) {
     return {raw, std::move(data)};
 }
 
+template<class Model = sorted::History>
 inline Bytes unpack(Block block, std::size_t size, unsigned workers = 1) {
     if (block.mode == raw) return std::move(block.data);
     if (block.mode == copies) return copy_decode(block.data, size);
-    if (block.mode == samples) return numeric::decode(block.data, size);
+    if (block.mode == samples) return numeric::decode<std::is_same_v<Model, sorted::Striped>>(block.data, size, workers);
     if (block.mode != runs) throw std::runtime_error("unknown fast block mode");
     View data = block.data;
     ans::require(data.size() >= 2);
@@ -245,7 +283,7 @@ inline Bytes unpack(Block block, std::size_t size, unsigned workers = 1) {
     auto entries = filter == tiled ? size / tile_size : 0;
     ans::require(data.size() >= entries + 2 && (filter != tiled || entries));
     data = data.first(data.size() - 2);
-    auto output = sorted::decode(data.first(data.size() - entries), size, workers);
+    auto output = sorted::decode<Model>(data.first(data.size() - entries), size, workers);
     apply(output, filter, data.last(entries), true);
     return output;
 }

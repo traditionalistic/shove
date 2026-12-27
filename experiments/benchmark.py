@@ -41,8 +41,33 @@ def commands(args, source, archive, restored):
     unpack = [exe, "unpack", archive, restored]
     yield "shove", [exe, "pack", source, archive], unpack
     yield "fast", [exe, "pack", "--fast", source, archive], unpack
+    if args.only:
+        yield "experimental", [exe, "pack", "--experimental", source, archive], unpack
+        # A separate archive for each input. Store the basename, never its full path.
+        for level in (1, 6, 9):
+            pack = ["zip", "-q", "-j", "-X", f"-{level}", archive, source]
+            yield f"zip{level}", pack, ["unzip", "-p", archive]
+            if level == 6:
+                # Time a second decoder on exactly the same ZIP bytes.
+                yield "zip6bsd", pack, ["bsdtar", "-xOf", archive]
+        for level, suffix, flags in (
+            (1, "", []), (3, "", []), (5, "", []),
+            (3, "t4", ["-mt4"]), (5, "t4", ["-mt4"]), (5, "d256", ["-md256m"]),
+        ):
+            yield (f"rar{level}{suffix}",
+                   ["rar", "a", "-cfg-", "-idq", "-ep", "-ts-", f"-m{level}", *flags, archive, source],
+                   ["rar", "p", "-cfg-", *flags, archive])
+        for level in (3, 19):
+            yield (f"long{level}", ["zstd", "-q", "-T4", f"-{level}", "--long=28", "-c", source],
+                   ["zstd", "-d", "--long=28", "-c", archive])
+        yield ("bsc256", ["bsc", "e", source, archive, "-b268435456", "-H21", "-e2", "-T4"],
+               ["bsc", "d", archive, restored, "-T4"])
+        # Only canonical P6 headers survive the PPM round trip. compare() checks the full file.
+        yield ("webp", ["cwebp", "-quiet", "-lossless", "-z", "9", source, "-o", archive],
+               ["dwebp", "-quiet", "-ppm", archive, "-o", restored])
     if baseline:
-        yield "baseline", [baseline, "pack", "--fast", source, archive], [baseline, "unpack", archive, restored]
+        flags = [] if args.baseline_mode == "shove" else ["--" + args.baseline_mode]
+        yield "baseline", [baseline, "pack", *flags, source, archive], [baseline, "unpack", archive, restored]
     for label, program, flags in (
         ("zstd3", "zstd", ["-q", "-T1", "-3"]),
         ("zstd19", "zstd", ["-q", "-T1", "-19"]),
@@ -62,7 +87,7 @@ def commands(args, source, archive, restored):
            ["zpaq", "extract", archive, source.name, "-to", restored, "-threads", "1"])
     raw = ["flac", "--silent", "--force-raw-format", "--endian=little", "--sign=signed"]
     yield ("flac", [*raw, "-8", "--no-padding", "--no-seektable", f"--channels={args.flac_channels}",
-                    "--bps=16", f"--sample-rate={args.flac_rate}", "-o", archive, source],
+                    f"--bps={args.flac_bits}", f"--sample-rate={args.flac_rate}", "-o", archive, source],
            [*raw, "-d", "-o", restored, archive])
 
 
@@ -95,10 +120,13 @@ def compare(args, name, directory):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--baseline", help="another shove binary to compare in fast mode")
-parser.add_argument("--flac-rate", type=int, default=360, help="sample rate for FLAC on raw s16le (default 360 Hz)")
-parser.add_argument("--flac-channels", type=int, default=2, help="interleaved s16le channels for FLAC (default 2)")
-parser.add_argument("--only", help="comma-separated methods, e.g. fast,zstd3t4,zstd19t4,bsc")
+parser.add_argument("--baseline", help="another shove binary to compare")
+parser.add_argument("--baseline-mode", choices=("shove", "fast", "experimental"), default="fast",
+                    help="packing mode for the baseline binary (default fast)")
+parser.add_argument("--flac-rate", type=int, default=360, help="sample rate for FLAC on raw PCM (default 360 Hz)")
+parser.add_argument("--flac-channels", type=int, default=2, help="interleaved PCM channels for FLAC (default 2)")
+parser.add_argument("--flac-bits", type=int, choices=(16, 24), default=16, help="signed little-endian PCM bits per sample")
+parser.add_argument("--only", help="comma-separated methods, e.g. fast,experimental,zip6,zip6bsd,zip9,rar3,rar3t4,rar5d256")
 parser.add_argument("--repeat", type=int, default=1, help="trials per file, reversing method order each time")
 parser.add_argument("exe", help="path to shove")
 parser.add_argument("files", nargs="+")
