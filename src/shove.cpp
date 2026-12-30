@@ -325,7 +325,7 @@ void usage(std::ostream& out) {
         << "       shove unpack" << flags << " [--] ARCHIVE OUTPUT\n"
         << "       shove diff" << flags << " [--] BASE NEW PATCH\n"
         << "       shove apply" << flags << " [--] BASE PATCH OUTPUT\n"
-        << "       shove -h | --help\n\n"
+        << "       shove -h | --help | --version\n\n"
         << "  --auto            choose a codec by sampling each large block (SHV3)\n"
         << "  --max             compare full compressed blocks (SHV3)\n"
         << "  --ultra           also try a neural mixer and TAR/BMP filters (SHV4)\n"
@@ -399,10 +399,16 @@ void run(const Options& options) {
 
 int main(int argc, char** argv) try {
     auto args = std::span(argv, argc).subspan(1);
-    if (args.size() == 1 &&
-        (std::string_view(args[0]) == "--help" || std::string_view(args[0]) == "-h")) {
-        shove::usage(std::cout);
-        return 0;
+    if (args.size() == 1) {
+        std::string_view flag = args.front();
+        if (flag == "--version") {
+            std::cout << "shove " << SHOVE_VERSION << '\n';
+            return 0;
+        }
+        if (flag == "--help" || flag == "-h") {
+            shove::usage(std::cout);
+            return 0;
+        }
     }
     auto options = shove::parse_options(args);
     if (!options) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(shove LANGUAGES C CXX)
+project(shove VERSION 0.1.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 find_package(libsais 2.12.3 CONFIG QUIET)
@@ -20,6 +20,7 @@ endif()
 
 add_executable(shove src/shove.cpp)
 target_compile_features(shove PRIVATE cxx_std_20)
+target_compile_definitions(shove PRIVATE SHOVE_VERSION="${PROJECT_VERSION}")
 target_compile_options(shove PRIVATE -Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
 target_link_libraries(shove PRIVATE Threads::Threads libsais)
@@ -88,6 +89,7 @@ if(NOT APPLE)
 endif()
 
 install(TARGETS shove RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/shove")
 foreach(section IN ITEMS 1 5)
     install(FILES man/shove.${section} DESTINATION "${CMAKE_INSTALL_MANDIR}/man${section}")
     install(FILES man/ru/shove.${section} DESTINATION "${CMAKE_INSTALL_MANDIR}/ru/man${section}")

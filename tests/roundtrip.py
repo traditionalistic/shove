@@ -262,8 +262,12 @@ class ArchiveTests(ShoveTest):
         self.invoke("apply", "patch", "output", expected=2)
         self.invoke("bad", expected=2)
         self.invoke(expected=2)
+        version = subprocess.check_output([self.exe, "--version"])
+        self.assertRegex(version, rb"^shove [0-9]+\.[0-9]+\.[0-9]+\n\Z")
+        self.invoke("--version", "extra", expected=2)
         help_text = subprocess.check_output([self.exe, "--help"])
         self.assertEqual(subprocess.check_output([self.exe, "-h"]), help_text)
+        self.assertIn(b"--version", help_text)
         for command in ("pack", "unpack", "diff", "apply"):
             self.assertIn(f"shove {command} ".encode(), help_text)
         flags = [mode for mode in MAGIC if mode]

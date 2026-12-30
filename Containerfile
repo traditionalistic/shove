@@ -1,7 +1,7 @@
 FROM alpine:3.22 AS build
 RUN apk add --no-cache cmake g++ make openssl-dev libsodium-dev libbsd-dev python3 mandoc
 WORKDIR /src
-COPY CMakeLists.txt ./
+COPY CMakeLists.txt LICENSE ./
 COPY man/ man/
 COPY src/ src/
 COPY tests/ tests/

@@ -1,2 +1,4 @@
 /build/
+/.serena/
 __pycache__/
+.DS_Store

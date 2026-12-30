@@ -4,7 +4,24 @@
 
 Архиватор без потерь на C++20. Сжимает файлы и [целые каталоги](#архивация-каталога), создаёт патчи между двумя версиями файла. Архивы и патчи можно [защитить паролем](#защита-паролем).
 
-[Сборка](#сборка-и-запуск) · [Установка и справка](#установка-и-справка) · [Команды](man/ru/shove.1) · [Форматы файлов](man/ru/shove.5) · [Каталоги и `--ultra`](ULTRA.md) · [Сравнение с KGB](DENSITY.md)
+[Скачать](https://github.com/traditionalistic/shove/releases/latest) · [Сборка](#сборка-и-запуск) · [Команды](man/ru/shove.1) · [Форматы файлов](man/ru/shove.5) · [Каталоги и `--ultra`](ULTRA.md) · [Сравнение с KGB](DENSITY.md) · [MIT](LICENSE)
+
+## Быстрый старт
+
+На [странице релиза](https://github.com/traditionalistic/shove/releases/latest) выберите `macos-universal` для Apple Silicon или Intel, `linux-x86_64` для Linux на x86-64 или `linux-arm64` для Linux на ARM64. Скачайте архив и `SHA256SUMS`. В описании релиза приведены команды проверки и распаковки.
+
+Перейдите в распакованный каталог. Для проверки можно заархивировать и восстановить сами руководства.
+
+```sh
+./bin/shove --version
+./bin/shove pack --experimental share/man manuals.shs
+./bin/shove unpack manuals.shs restored
+diff -r share/man restored
+```
+
+Для защиты паролем добавьте `-p` после `pack`. При распаковке Shove запросит пароль сам. Путь для результата должен быть свободен. Пока форматы экспериментальные, сохраняйте оригиналы.
+
+## Выбор режима
 
 Для папок с исходниками начните с **`pack --experimental`**. Shove объединяет содержимое файлов в общий поток и использует повторы между файлами. [Три версии Git](ULTRA.md#что-даёт-общая-история) общим объёмом 137,56 МБ заняли **7,66 МБ** у Shove, 9,61 МБ у RAR с общей историей и 40,77 МБ у ZIP. На Apple M3 Pro Shove упаковал 13 902 файла за **0,84 с** и распаковал за **1,14 с**.
 
@@ -39,12 +56,13 @@ SIMD ускоряет поиск границ серий и фильтр PCM24. 
 
 ## Сборка и запуск
 
-Нужны CMake от 3.16, компиляторы C и C++20 и POSIX. Для SHA-256 на macOS используется CommonCrypto, на других системах — заголовки и библиотека OpenSSL Crypto. Для тестов нужен Python от 3.9. Для сортировки блоков используется [libsais 2.12.3](https://github.com/IlyaGrebnov/libsais/releases/tag/v2.12.3) под лицензией Apache-2.0. CMake ищет установленный пакет. Если его нет, при настройке скачивает исходники с проверкой SHA-256. Для автономной сборки можно указать `-DFETCHCONTENT_SOURCE_DIR_LIBSAIS=/полный/путь/к/libsais`.
+Нужны CMake от 3.16, компиляторы C и C++20 и POSIX. Для SHA-256 на macOS используется CommonCrypto, на других системах — заголовки и библиотека OpenSSL Crypto. Для тестов нужен Python от 3.9. Для сортировки блоков используется [libsais 2.12.3](https://github.com/IlyaGrebnov/libsais/releases/tag/v2.12.3) под лицензией [Apache-2.0 с исключениями LLVM](https://github.com/IlyaGrebnov/libsais/blob/v2.12.3/LICENSE). CMake ищет установленный пакет. Если его нет, при настройке скачивает исходники с проверкой SHA-256. Для автономной сборки можно указать `-DFETCHCONTENT_SOURCE_DIR_LIBSAIS=/полный/путь/к/libsais`.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+./build/shove --version
 ```
 
 Для работы с паролями нужны libsodium и функция `readpassphrase`. На macOS достаточно `brew install libsodium`. В Debian и Ubuntu установите `libsodium-dev` и `libbsd-dev`. CMake по умолчанию включает поддержку при наличии зависимостей. Добавьте `-DSHOVE_PASSWORDS=ON` к команде настройки, чтобы сборка требовала их наличия. Вариант `-DSHOVE_PASSWORDS=OFF` работает только с открытыми архивами. Проверить возможности сборки можно командой `./build/shove --help`.

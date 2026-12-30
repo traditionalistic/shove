@@ -25,7 +25,7 @@ shove \- compress files and directories or transfer changes between two file ver
 .I base patch output
 .HP 6
 .B shove
-.BR \-h " | " \-\-help
+.BR \-h " | " \-\-help " | " \-\-version
 .SH DESCRIPTION
 .B shove
 compresses files and directories without loss.
@@ -145,6 +145,10 @@ Use this before a first path that begins with a dash.
 .BR \-h ", " \-\-help
 Show usage and the availability of password support, then exit.
 Use this option without a command.
+.TP
+.B \-\-version
+Print the version of Shove and exit.
+Use this option without a command.
 .SH DIRECTORIES
 Given a directory,
 .B pack
@@ -208,7 +212,7 @@ An abrupt termination can leave temporary data on disk.
 .SH EXIT STATUS
 .TP
 .B 0
-Success, including a help request.
+Success, including requests for help or the version number.
 .TP
 .B 1
 Processing failed.
