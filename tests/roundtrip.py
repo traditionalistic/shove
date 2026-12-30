@@ -1,6 +1,8 @@
 """Exercise the real CLI and the integrity checks for each archive mode."""
 
+import filecmp
 import hashlib
+import io
 import math
 from pathlib import Path
 import random
@@ -9,12 +11,20 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import unittest
 import zlib
 
 from shove_cli import ShoveTest
 
-MAGIC = {None: b"SHV1", "--fast": b"SHV2", "--experimental": b"SHX1"}
+MAGIC = {
+    None: b"SHV1",
+    "--fast": b"SHV2",
+    "--experimental": b"SHX1",
+    "--auto": b"SHV3",
+    "--max": b"SHV3",
+    "--ultra": b"SHV4",
+}
 
 
 def limit_output():
@@ -26,6 +36,46 @@ def limit_output():
 def frame(mode, size, payload, magic=b"SHV1"):
     check = zlib.crc32(payload, mode)
     return struct.pack("<4sQBII", magic, size, mode, len(payload), check) + payload + bytes(32)
+
+
+def tarball(count=128):
+    archive = io.BytesIO()
+    rng = random.Random(9223)
+    with tarfile.open(fileobj=archive, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for i in range(count):
+            name = f"sub{(i // 8) % 4}/test-{i:03d}." + ("bin" if i % 2 else "txt")
+            entry = tarfile.TarInfo(name)
+            content = rng.randbytes(127 + i) if i % 2 else f"id={i}\ncount={i % 7}\n".encode() * 12
+            entry.size = len(content)
+            tar.addfile(entry, io.BytesIO(content))
+    return archive.getvalue()
+
+
+def bitmap(width=197, height=153, bits=24, seed=729, colors=0):
+    rng = random.Random(seed)
+    channels = bits // 8
+    stride = (width * channels + 3) & ~3
+    gap = rng.randbytes(1024 if bits == 8 else 23)
+    trailer = b"end of bitmap"
+    offset = 54 + len(gap)
+    size = stride * abs(height)
+    data = bytearray(struct.pack("<2sIII", b"BM", offset + size + len(trailer), 0, offset))
+    data.extend(struct.pack("<IiiHHIIiiII", 40, width, height, 1, bits, 0, size, 0, 0, 0, 0))
+    data.extend(gap)
+    palette = [rng.randbytes(channels) for _ in range(colors)]
+    for y in range(abs(height)):
+        for x in range(width):
+            if palette:
+                data.extend(rng.choice(palette))
+                continue
+            luma = (y // 2 + x // 3 + rng.randrange(9)) & 255
+            data.append(luma)
+            if channels > 1:
+                data.extend(((luma + rng.randrange(4)) & 255, (luma - rng.randrange(3)) & 255))
+            if channels == 4:
+                data.append((x // 7) * 4 & 255)
+        data.extend(rng.randbytes(stride - width * channels))
+    return bytes(data) + trailer
 
 
 class ArchiveTests(ShoveTest):
@@ -71,7 +121,7 @@ class ArchiveTests(ShoveTest):
     def check_archive(self, result, mode, data):
         self.assertEqual(result[:4], MAGIC[mode])
         self.assertEqual(int.from_bytes(result[4:12], "little"), len(data))
-        width = 12 << 20 if mode else 64 << 20
+        width = {b"SHV1": 64, b"SHV3": 128, b"SHV4": 128}.get(result[:4], 12) << 20
         pos = 12
         if mode == "--experimental" and len(data) > width:
             self.assertIn(result[12], (0, 1))
@@ -208,14 +258,7 @@ class ArchiveTests(ShoveTest):
         self.reject(multi[:-33] + bytes([multi[-33] ^ 1]) + multi[-32:], b"damaged block")
 
     def test_arguments(self):
-        self.invoke("pack", "--fast", "source", expected=2)
         self.invoke("pack", "--bad", "source", "archive", expected=2)
-        self.invoke("unpack", "--fast", "source", "archive", expected=2)
-        self.invoke("pack", "--experimental", "source", expected=2)
-        self.invoke("unpack", "--experimental", "archive", "restored", expected=2)
-        self.invoke("pack", "--fast", "--fast", "source", "archive", expected=2)
-        self.invoke("diff", "--fast", "base", "source", "patch", expected=2)
-        self.invoke("apply", "--experimental", "base", "patch", "output", expected=2)
         self.invoke("apply", "patch", "output", expected=2)
         self.invoke("bad", expected=2)
         self.invoke(expected=2)
@@ -223,6 +266,234 @@ class ArchiveTests(ShoveTest):
         self.assertEqual(subprocess.check_output([self.exe, "-h"]), help_text)
         for command in ("pack", "unpack", "diff", "apply"):
             self.assertIn(f"shove {command} ".encode(), help_text)
+        flags = [mode for mode in MAGIC if mode]
+        for flag in flags:
+            self.assertIn(flag.encode(), help_text)
+            self.invoke("pack", flag, "source", expected=2)
+            self.invoke("unpack", flag, "archive", "restored", expected=2)
+            self.invoke("diff", flag, "base", "source", "patch", expected=2)
+            self.invoke("apply", flag, "base", "patch", "output", expected=2)
+            for other in flags:
+                self.invoke("pack", flag, other, "source", "archive", expected=2)
+        (self.root / "--max").write_bytes(self.text)
+        self.invoke("pack", "--auto", "--", "--max", "archive")
+        self.invoke("unpack", "archive", "restored")
+        self.assertEqual(self.restored.read_bytes(), self.text)
+
+    def test_adaptive_choices(self):
+        for data in (
+            b"",
+            b"x",
+            b"a" * 12,
+            b"a" * 13,
+            self.noise,
+            self.noise + self.shifts[5],
+            self.waveform,
+            self.points,
+            self.text,
+        ):
+            auto = self.round_trip(data, "--auto")
+            best = self.round_trip(data, "--max")
+            self.assertLessEqual(len(self.round_trip(data, "--ultra")), len(best))
+            self.assertLessEqual(len(best), len(auto))
+            self.assertLessEqual(len(best), len(self.round_trip(data)))
+
+        # A regular table makes the centre probe and a full comparison choose SHX1.
+        table = "".join(
+            f"{i:09d},{i%223:04d}-{i%100:02d},{i%367}.0256,{i*7:05d},_\r\n" for i in range(140000)
+        ).encode()
+        auto = self.round_trip(table, "--auto")
+        self.assertEqual(auto[12], 0x80 | 24)
+        self.assertEqual(auto, self.round_trip(table, "--max"))
+        self.assertEqual(auto[21:], self.round_trip(table, "--experimental")[21:])
+
+    def test_adaptive_models(self):
+        words = (
+            "абракадабра первый второй текст точка большой статья круг задача условия сжатия "
+            "проверяет вход файл слово слова он она другое когда тем речь текст большой город"
+        )
+        text = " ".join(random.Random(57).choices(words.split(), k=2500)).encode()
+        rng = random.Random(56)
+        code = bytearray()
+        for i in range(8192):
+            code.append(0xE8 + i % 2)
+            code.extend(struct.pack("<i", rng.randrange(32) * 1024 - len(code) - 4))
+            code.extend((0x90 + i % 5, rng.randrange(7), rng.randrange(255)))
+        rng = random.Random(137)
+        records = bytearray()
+        for i in range(4096):
+            step = rng.randrange(1, 21)
+            records.extend(struct.pack("<IBB", i * step, rng.randrange(256), step))
+        for data, mode, digest, neural_digest in (
+            (
+                text,
+                5,
+                "ee2551367d86892d2b6d13593ffaeeb02709434a4c865a46df51335bd849d688",
+                "57e78b86d7f51d9c4c4336e9325d428d234003f5fba268525d035fc34b15b307",
+            ),
+            (
+                code,
+                6,
+                "9a028d8495244fa32537d4b7e3fa408ec2f062e476903a9739d7311a2220d186",
+                "7473cbb18d173dbe30a385c032036821c8f901ea8f7507a2a4e83dfeb7528ea8",
+            ),
+            (
+                records,
+                7,
+                "3b5f090bcd401d29bdb4fcbbe620ad456e5270f2308ef347803cb458a47d5aef",
+                "78d24d031dbeba6d207b1767331ef3c780daf30d61bc21a74f193820625f3c8b",
+            ),
+        ):
+            archive = self.round_trip(data, "--max")
+            self.assertEqual(archive[12], mode)
+            self.assertLess(len(archive), len(self.round_trip(data, "--auto")))
+            self.check_vector(archive, digest)
+            self.assertEqual(archive, self.round_trip(data, "--max"))
+            self.reject(frame(mode, len(data), archive[21:-32] + b"x", b"SHV3"), b"invalid range")
+            self.reject(b"SHV1" + archive[4:], b"unknown block mode")
+
+            ultra = self.round_trip(data, "--ultra")
+            self.assertEqual(ultra[12], mode + 3)
+            self.check_vector(ultra, neural_digest)
+            self.assertLess(len(ultra), len(archive))
+            self.reject(b"SHV3" + ultra[4:], b"unknown block mode")
+            self.reject(frame(mode + 3, len(data), ultra[21:-32] + b"x", b"SHV4"), b"invalid range")
+            if mode == 5:
+                self.reject(frame(11, len(data), ultra[21:-32], b"SHV4"), b"invalid TAR layout")
+
+    def test_ultra_layouts(self):
+        # A TAR longer than 256 KiB exercises both changes in the neural learning rate.
+        for data, mode, digest in (
+            (tarball(320), 11, "7fc0ef6290e7b650b87bb73bb64ea692edca1894927b30ab6e2220b2ca8d35fb"),
+            (bitmap(), 12, "7684911d5df69f56dfdfb08ea1159fafd05edcd8efb287a1196fd8e59b9c35c5"),
+        ):
+            archive = self.round_trip(data, "--ultra")
+            self.assertEqual(archive[12], mode)
+            self.check_vector(archive, digest)
+            self.assertLess(len(archive), len(self.round_trip(data, "--max")))
+            self.reject(b"SHV3" + archive[4:], b"unknown block mode")
+            self.reject(frame(mode, len(data), archive[21:-32] + b"x", b"SHV4"))
+
+    def test_ultra_invalid_headers(self):
+        data = bitmap()
+        archive = self.round_trip(data, "--ultra")
+        for index in (0, 1, 3, 11, 15, 19, 23, 27, 29, 31):
+            payload = bytearray(archive[21:-32])
+            payload[index] ^= 0x80
+            self.reject(frame(12, len(data), payload, b"SHV4"))
+        self.reject(frame(14, 128, bytes(4), b"SHV4"), b"unknown block mode")
+        padded = bytearray(tarball())
+        padded[1000:1024] = bytes(range(24))
+        self.assertEqual(self.round_trip(padded, "--ultra")[12], 11)
+        padded[148] ^= 1
+        self.assertNotEqual(self.round_trip(padded, "--ultra")[12], 11)
+        for data in (
+            bitmap(143, -51, 32),
+            bitmap(159, -75, 8),
+            bitmap(91, 37, 24)[:-3],
+            tarball()[:-1536],
+        ):
+            self.round_trip(data, "--ultra")
+
+    def test_ultra_mixed_bitmaps(self):
+        image = bitmap()
+        for prefix, suffix in ((self.text, b"tail"), (b"", self.text), (self.noise, b"")):
+            data = prefix + image + suffix
+            packed = self.round_trip(data, "--ultra")
+            self.assertEqual(packed[12], 13)
+            self.assertLessEqual(len(packed), len(self.round_trip(data, "--max")))
+            self.reject(b"SHV3" + packed[4:], b"unknown block mode")
+            for damaged in (b"\x00\x00", b"\xff" * 6, packed[21:-33], packed[21:-32] + b"x"):
+                self.reject(frame(13, len(data), damaged, b"SHV4"))
+
+    def test_ultra_palettes(self):
+        rgb = bitmap(117, -65, 24, colors=37)
+        rgba = bitmap(113, 111, 32, colors=256)
+        for data in (rgb, rgba):
+            archive = self.round_trip(data, "--ultra")
+            self.assertEqual((archive[12], archive[21]), (12, 2))
+            self.assertLess(len(archive), len(data) // 2)
+            self.reject(frame(12, len(data), archive[21:-33], b"SHV4"))
+        # A one-color table allows index 0 only, even in a raw index stream.
+        offset = int.from_bytes(rgba[10:14], "little")
+        tail = rgba[offset + 113 * 111 * 4 :]
+        palette = b"\x02" + rgba[:offset] + tail + b"\0" + rgba[offset : offset + 4]
+        invalid = palette + b"\x01" + bytes(113 * 111 - 1)
+        self.reject(frame(12, len(rgba), invalid, b"SHV4"), b"invalid fast stream")
+        images = rgb + bitmap(121, -43) + rgba
+        archive = self.round_trip(images, "--ultra")
+        self.assertEqual((archive[12], archive[21]), (12, 3))
+        self.check_vector(archive, "3663f400fa43f8e732309cc218ad8752f5db0adf6a6beb229bfda8f653ffb278")
+        payload = archive[21:-32]
+        for damaged in (payload[:-1], payload + b"x", b"\x03\x00", b"\x03\x01\x03"):
+            self.reject(frame(12, len(images), damaged, b"SHV4"))
+        mixed = self.round_trip(b"start" + images + b"end", "--ultra")
+        self.assertEqual(mixed[12], 13)
+
+    def test_adaptive_bitmap(self):
+        # Nonstandard row width. Neither a filename nor an image header is available.
+        rows = bytearray()
+        for y in range(256):
+            row = 0
+            for x in range(67 * 8):
+                inside = (x - 170) ** 2 + (y - 128) ** 2 < (100 + y // 4) ** 2
+                stripe = (x + y // 2) % 127 < 6 or (x // 7) % 7 == 1 and y // 31 % 2 == 1
+                row = 2 * row + int(inside or stripe)
+            rows.extend(row.to_bytes(67, "big"))
+        archive = self.round_trip(rows, "--auto")
+        self.assertEqual(archive[12], 4)
+        self.assertEqual(archive[21:23], struct.pack("<H", 67))
+        self.assertEqual(self.round_trip(rows, "--max"), archive)
+        self.check_vector(archive, "3663a41ab114f7287424372d2e4e139a8557ac7dc57c3ed04d353dfcb3645a28")
+        self.reject(frame(4, len(rows), archive[21:-32] + b"x", b"SHV3"), b"invalid range")
+        for stride in (0, 1, 15, 65, 4096):
+            payload = struct.pack("<H", stride) + archive[23:-32]
+            self.reject(frame(4, len(rows), payload, b"SHV3"), b"invalid bitmap stride")
+
+    def test_adaptive_boundaries(self):
+        # One byte past the 128 MiB limit gives two unequal four-byte-aligned starts.
+        n = (128 << 20) + 1
+        with self.source.open("wb") as stream:
+            stream.truncate(n)
+        self.invoke("pack", "--max", "source", "archive")
+        archive = self.archive.read_bytes()
+        self.assertEqual(archive[:12], struct.pack("<4sQ", b"SHV3", n))
+        pos = 12
+        for width in ((64 << 20) + 4, (64 << 20) - 3):
+            mode, size, crc = struct.unpack_from("<BII", archive, pos)
+            self.assertEqual((mode, size), (1, 7))
+            data = archive[pos + 9 : pos + 9 + size]
+            self.assertEqual(zlib.crc32(data, mode), crc)
+            token = sum((b & 127) << (7 * i) for i, b in enumerate(data[2:-1]))
+            self.assertEqual(token, 2 * (width - 2) + 1)
+            pos += 9 + size
+        self.assertEqual(pos, len(archive) - 32)
+        self.invoke("unpack", "archive", "restored")
+        self.assertTrue(filecmp.cmp(self.source, self.restored, shallow=False))
+        self.restored.unlink()
+        self.reject(archive[:-33] + bytes([archive[-33] ^ 1]) + archive[-32:], b"damaged block")
+        self.invoke("pack", "--ultra", "source", "second")
+        self.assertEqual((self.root / "second").read_bytes(), b"SHV4" + archive[4:])
+        self.invoke("unpack", "second", "restored")
+        self.assertTrue(filecmp.cmp(self.source, self.restored, shallow=False))
+
+    def test_damaged_adaptive_archive(self):
+        for mode in (0x80, 0x81, 0x82, 0x83):
+            self.reject(frame(mode, 12, b"x", b"SHV3"), b"invalid SHV3 mode")
+        self.reject(frame(3, 32, b"", b"SHV3"), b"missing reference block")
+        self.reject(frame(4, 256, bytes(5), b"SHV3"), b"short bitmap")
+        self.reject(frame(4, 112, b"\x10\0" + bytes(4), b"SHV3"), b"invalid bitmap stride")
+        for mode in (5, 6, 7):
+            self.reject(frame(mode, 128 << 20, b"x", b"SHV3"), b"truncated range")
+        self.reject(frame(0x86, 21, b"\x00", b"SHV3"), b"invalid fast stream")
+        self.reject(frame(0xC4, 32, b"x", b"SHV3"), b"invalid fast stream")
+        self.reject(frame(0x84, 13 << 20, b"x", b"SHV3"), b"invalid fast stream")
+        self.reject(frame(8, 32, b"123", b"SHV3"), b"unknown block mode")
+        archive = self.round_trip(self.text, "--auto")
+        self.reject(archive[:-1] + bytes([archive[-1] ^ 1]), b"file checksum mismatch")
+        self.reject(archive + b"x", b"extra data")
+        (self.root / "base").write_bytes(b"")
+        self.reject(archive, b"wrong command", patch=True)
 
     def test_experimental_fields(self):
         for data in (b"", b"x", self.noise, self.noise + self.shifts[3], bytes(range(256)) * 8192):
@@ -326,6 +597,9 @@ class ArchiveTests(ShoveTest):
         sample = random.Random(274).randbytes(13 << 20)
         twin = self.round_trip(sample + b"edit!" + sample, "--experimental")
         self.assertTrue(twin[12:14] == b"\x01\x06" and len(twin) < len(sample) + 128)
+        automatic = self.round_trip(sample + b"edit!" + sample, "--auto")
+        self.assertEqual(automatic[12], 0x80 | 6)
+        self.assertEqual(automatic[21:], twin[22:])
         self.reject(twin[:12] + b"\x02" + twin[13:], b"invalid fast stream")
         self.reject(twin[:-1] + bytes([twin[-1] ^ 1]), b"file checksum mismatch")
         (self.root / "twin").write_bytes(twin)

@@ -103,26 +103,35 @@ inline Byte candidate_filter(View data) {
     return raw;
 }
 
-inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
-    if (base.size() >= data.size() && std::equal(data.begin(), data.end(), base.begin()))
-        return {difference, {}};
-
+// Keep the first shortest candidate. The original bytes stay with the
+// caller until all readers of the block (including async trials) finish.
+struct BlockChoice {
+    std::size_t limit;
     Block best{raw, {}};
-    auto limit = [&] { return best.mode == raw ? data.size() : best.data.size(); };
-    auto consider = [&](Byte mode, Bytes encoded) {
-        if (!encoded.empty() && encoded.size() < limit()) best = {mode, std::move(encoded)};
-    };
 
-    if (data.size() > 12) consider(copies, copy_encode(data));
-    if (best.mode == copies && best.data.size() < 32) return best;
+    void consider(Byte mode, Bytes encoded) {
+        if (encoded.empty() || encoded.size() >= limit) return;
+        limit = encoded.size();
+        best = {mode, std::move(encoded)};
+    }
+
+    Block finish(Bytes data) {
+        if (best.mode == raw) best.data = std::move(data);
+        return std::move(best);
+    }
+};
+
+inline void try_dense(View data, View base, unsigned budget, BlockChoice& choice) {
+    if (data.size() > 12) choice.consider(copies, copy_encode(data));
+    if (choice.best.mode == copies && choice.limit < 32) return;
     if (!base.empty() && data.size() > 8) {
         auto delta = make_delta(base, data);
         auto stream = View(delta).subspan(4);
         if (stream.size() <= data.size() * 2 && !noisy(stream)) {
-            auto compressed = compress(stream, limit() - 4);
+            auto compressed = compress(stream, choice.limit - 4);
             if (!compressed.empty()) {
                 compressed.insert(compressed.begin(), delta.begin(), delta.begin() + 4);
-                consider(difference, std::move(compressed));
+                choice.consider(difference, std::move(compressed));
             }
         }
     }
@@ -131,19 +140,27 @@ inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
         auto filtered = [&](std::size_t cutoff) {
             if (filter < decimals)
                 return compress(filter_words(data, filter - words + 1, false), cutoff);
-            auto transformed = data;
+            Bytes transformed(data.begin(), data.end());
             filter_decimals(transformed, filter - decimals + 1, false);
             return compress(transformed, cutoff);
         };
         // Compare in a fixed order so scheduling cannot break ties.
         std::future<Bytes> trial;
         if (filter != raw && budget > 1 && data.size() >= 65536)
-            trial = std::async(std::launch::async, filtered, limit());
-        consider(predictive, compress(data, limit()));
-        if (filter != raw) consider(filter, trial.valid() ? trial.get() : filtered(limit()));
+            trial = std::async(std::launch::async, filtered, choice.limit);
+        choice.consider(predictive, compress(data, choice.limit));
+        if (filter != raw)
+            choice.consider(filter, trial.valid() ? trial.get() : filtered(choice.limit));
     }
-    if (best.mode == raw) best.data = std::move(data);
-    return best;
+}
+
+inline Block pack_block(Bytes data, View base, unsigned budget = 1) {
+    if (!base.empty() && base.size() >= data.size() &&
+        std::equal(data.begin(), data.end(), base.begin()))
+        return {difference, {}};
+    BlockChoice choice{data.size()};
+    try_dense(data, base, budget, choice);
+    return choice.finish(std::move(data));
 }
 
 inline Bytes unpack_delta(View data, std::size_t size, Bytes base) {

@@ -1,4 +1,4 @@
-#include "archive.hpp"
+#include "solid.hpp"
 
 #include <atomic>
 #include <deque>
@@ -36,7 +36,7 @@ bool wide_window(Input& input) {
 
 // The producer never changes a published prefix. Hashing and temporary
 // output may trail it independently, even when a copy overlaps its source.
-void write_repeated(Output& output, Digest& content, const experimental::DecodedFrame& frame,
+void write_repeated(auto& output, Digest& content, const experimental::DecodedFrame& frame,
                     unsigned size) {
     auto buffer = std::make_unique_for_overwrite<Byte[]>(size);
     std::atomic<unsigned> ready{0};
@@ -77,6 +77,11 @@ struct Workers {
 };
 
 Workers plan_workers(const Archive& archive, unsigned cpus) {
+    // Keep at most one 128 MiB input alive while its models compete.
+    constexpr auto gpu_threshold = 32 * sorted::block_size;
+    if (adaptive_format(archive.format))
+        return {1, {std::min(cpus, parallel::limit), archive.size >= gpu_threshold}};
+
     unsigned limit = 2;
     if (archive.format == shv2) limit = 4;
     if (archive.format == shx1) limit = 12;
@@ -88,7 +93,6 @@ Workers plan_workers(const Archive& archive, unsigned cpus) {
         archive.wide ? 1 : std::clamp<std::uint64_t>(archive.block_count(), 1, max_blocks);
     auto per_block = archive.wide ? budget : std::min(parallel::limit, budget / blocks);
     // Metal startup only pays off for long inputs. Each block still checks for PCM24.
-    constexpr auto gpu_threshold = 32 * sorted::block_size;
     return {blocks, {per_block, archive.size >= gpu_threshold}};
 }
 
@@ -122,19 +126,22 @@ public:
     }
 };
 
-Block encode(Magic format, Bytes data, View prior, parallel::Budget budget) {
+Block encode(Magic format, Bytes data, View prior, parallel::Budget budget, adaptive::Search search) {
+    if (adaptive_format(format)) return adaptive::pack(std::move(data), budget, search);
     if (format == shx1) return experimental::pack(std::move(data), budget);
     if (format == shv2) return fast::pack(std::move(data), budget.cpu);
     return pack_block(std::move(data), prior, budget.cpu);
 }
 
 Bytes decode(Magic format, Block block, unsigned size, Bytes prior, parallel::Budget budget) {
+    if (adaptive_format(format))
+        return adaptive::unpack(std::move(block), size, budget, format == shv4);
     if (format == shx1) return experimental::unpack(std::move(block), size, budget);
     if (format == shv2) return fast::unpack(std::move(block), size, budget.cpu);
     return unpack_block(std::move(block), size, std::move(prior));
 }
 
-void write_decoded(Output& output, Digest& content, View data, bool parallel) {
+void write_decoded(auto& output, Digest& content, View data, bool parallel) {
     if (parallel && data.size() >= 1u << 20) {
         auto writing = std::async(std::launch::async, [&] { output.write(data); });
         content.update(data);
@@ -170,13 +177,14 @@ public:
     }
 };
 
-void convert(const Archive& archive, bool packing, Input& input, Input* base, Output& output) {
+template<bool packing>
+void convert(const Archive& archive, auto& input, Input* base, auto& output, Digest& content,
+             adaptive::Search search = adaptive::Search::probe) {
     auto cpus = std::max(1u, std::thread::hardware_concurrency());
     auto [workers, budget] = plan_workers(archive, cpus);
-    Digest content;
     Reference reference(base);
     BlockQueue queue(workers, [&](const Block& block) {
-        if (packing)
+        if constexpr (packing)
             write_block(output, block);
         else
             write_decoded(output, content, block.data, archive.accelerated() && cpus > 1);
@@ -189,7 +197,7 @@ void convert(const Archive& archive, bool packing, Input& input, Input* base, Ou
         remaining -= size;
         auto prior = reference.read(width);
         auto format = archive.format;
-        if (packing) {
+        if constexpr (packing) {
             Bytes data(size);
             input.read(data);
             if (archive.wide && cpus > 1) {
@@ -201,12 +209,16 @@ void convert(const Archive& archive, bool packing, Input& input, Input* base, Ou
                 continue;
             }
             content.update(data);
-            queue.submit([data = std::move(data), prior = std::move(prior), format, budget]() mutable {
-                return encode(format, std::move(data), prior, budget);
-            });
+            queue.submit(
+                [data = std::move(data), prior = std::move(prior), format, budget, search]() mutable {
+                    return encode(format, std::move(data), prior, budget, search);
+                });
         } else {
             auto block = read_block(input, size);
-            if (archive.wide && cpus >= 3 && block.mode == experimental::frame) {
+            bool frame_mode = (archive.wide && block.mode == experimental::frame) ||
+                              (adaptive_format(format) &&
+                               block.mode == (adaptive::experimental_flag | experimental::frame));
+            if (frame_mode && cpus >= 3) {
                 auto frame = experimental::unpack_frame(block.data, size, budget);
                 if (frame.commands.empty())
                     write_decoded(output, content, frame.decoded, true);
@@ -224,12 +236,12 @@ void convert(const Archive& archive, bool packing, Input& input, Input* base, Ou
     queue.finish();
 
     if (base) {
-        if (packing)
+        if constexpr (packing)
             output.write(reference.finish());
         else
             check_digest(input, reference.finish(), "wrong base content");
     }
-    if (packing)
+    if constexpr (packing)
         output.write(content.finish());
     else
         check_digest(input, content.finish(), "file checksum mismatch");
@@ -239,6 +251,7 @@ void convert(const Archive& archive, bool packing, Input& input, Input* base, Ou
 struct Options {
     bool packing = false;
     Magic format = shv1;
+    adaptive::Search search = adaptive::Search::probe;
     Password password = Password::none;
     const char* base = nullptr;
     const char* input = nullptr;
@@ -264,9 +277,20 @@ std::optional<Options> parse_options(std::span<char*> args) {
         if (!flag.starts_with('-')) break;
         args = args.subspan(1);
         if (flag == "--") break;
-        if (flag == "--fast" || flag == "--experimental") {
+        if (flag == "--fast" || flag == "--experimental" || flag == "--auto" || flag == "--max" ||
+            flag == "--ultra") {
             if (command != "pack" || options.format != shv1) return std::nullopt;
-            options.format = flag == "--fast" ? shv2 : shx1;
+            if (flag == "--fast")
+                options.format = shv2;
+            else if (flag == "--experimental")
+                options.format = shx1;
+            else if (flag == "--ultra") {
+                options.format = shv4;
+                options.search = adaptive::Search::ultra;
+            } else {
+                options.format = shv3;
+                if (flag == "--max") options.search = adaptive::Search::full;
+            }
         } else if (flag == "-p" || flag == "--password" || flag == "--password-stdin") {
             if (options.password != Password::none) return std::nullopt;
             options.password = flag == "--password-stdin" ? Password::stdin_line : Password::prompt;
@@ -296,34 +320,78 @@ void usage(std::ostream& out) {
     constexpr auto flags = "";
     constexpr auto details = "  Password protection unavailable in this build.\n";
 #endif
-    out << "usage: shove pack [--fast|--experimental]" << flags << " [--] INPUT ARCHIVE\n"
+    out << "usage: shove pack [--auto|--max|--ultra|--fast|--experimental]" << flags
+        << " [--] INPUT ARCHIVE\n"
         << "       shove unpack" << flags << " [--] ARCHIVE OUTPUT\n"
         << "       shove diff" << flags << " [--] BASE NEW PATCH\n"
         << "       shove apply" << flags << " [--] BASE PATCH OUTPUT\n"
         << "       shove -h | --help\n\n"
+        << "  --auto            choose a codec by sampling each large block (SHV3)\n"
+        << "  --max             compare full compressed blocks (SHV3)\n"
+        << "  --ultra           also try a neural mixer and TAR/BMP filters (SHV4)\n"
         << "  --fast            use fast compression (SHV2)\n"
         << "  --experimental    use experimental compression (SHX1)\n"
         << details << "  --                end options before a path starting with '-'\n\n"
+        << "Pack a directory as one solid stream (SHS1). Unpack restores it to a new directory.\n"
         << "The output path must be unused.\n"
         << "See shove(1) for examples and shove(5) for file formats.\n";
 }
 
+void pack_directory(const Options& options, Output& output) {
+    solid::Descriptor root;
+    root.reset(::open(solid::directory_path(options.input).c_str(), solid::directory_flags));
+    auto catalog = solid::Catalog::scan(root.get());
+    Archive archive{options.format, catalog.size};
+    archive.solid = true;
+    archive.wide = archive.has_window_flag();
+    catalog.order_files(archive.block_count() > 1);
+    Digest content;
+    output.open(options.password);
+    write_header(output, archive, nullptr);
+    solid::write_catalog(output, content, catalog);
+    solid::Files<true> files(catalog, root.get());
+    convert<true>(archive, files, nullptr, output, content, options.search);
+    output.commit();
+}
+
+void unpack_directory(const Archive& archive, Input& input, const char* destination) {
+    Digest content;
+    auto catalog = solid::read_catalog(input, content, archive.size);
+    solid::StagingDirectory stage(destination);
+    solid::Descriptor root;
+    root.reset(::open(stage.name(), solid::directory_flags));
+    solid::Files<false> files(catalog, root.get());
+    convert<false>(archive, input, nullptr, files, content);
+    files.check_end();
+    stage.commit();
+}
+
 void run(const Options& options) {
+    Output output(options.output);
+    if (std::filesystem::is_directory(options.input)) {
+        if (options.packing && !options.base) return pack_directory(options, output);
+        throw std::runtime_error("expected a file as input");
+    }
+
     std::optional<Input> base;
+    if (options.base && std::filesystem::is_directory(options.base))
+        throw std::runtime_error("expected a file as base");
     if (options.base) base.emplace(options.base);
     Input input(options.input);
-    Output output(options.output);
     auto reference = base ? &*base : nullptr;
-    Archive archive{options.format, input.size};
+    Digest content;
     if (options.packing) {
+        Archive archive{options.format, input.size};
         output.open(options.password);
         if (archive.has_window_flag()) archive.wide = wide_window(input);
         write_header(output, archive, reference);
+        convert<true>(archive, input, reference, output, content, options.search);
     } else {
-        archive = read_header(input, options.password, reference);
+        auto archive = read_header(input, options.password, reference);
+        if (archive.solid) return unpack_directory(archive, input, options.output);
         output.open();
+        convert<false>(archive, input, reference, output, content);
     }
-    convert(archive, options.packing, input, reference, output);
     output.commit();
 }
 

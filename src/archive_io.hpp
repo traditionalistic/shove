@@ -20,6 +20,15 @@ using Magic = std::array<Byte, 4>;
     throw std::system_error(errno, std::generic_category(), what);
 }
 
+inline void write_all(int fd, View bytes) {
+    while (!bytes.empty()) {
+        auto n = ::write(fd, bytes.data(), bytes.size());
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) io_error("writing output");
+        bytes = bytes.subspan(std::size_t(n));
+    }
+}
+
 // A hard link publishes the complete file atomically and refuses to replace any name.
 class Output {
     std::filesystem::path path;
@@ -28,15 +37,6 @@ class Output {
 #ifdef SHOVE_PASSWORDS
     std::unique_ptr<protection::Writer> writer;
 #endif
-
-    void write_raw(View bytes) {
-        while (!bytes.empty()) {
-            auto n = ::write(fd, bytes.data(), bytes.size());
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) io_error("writing output");
-            bytes = bytes.subspan(std::size_t(n));
-        }
-    }
 
 public:
     explicit Output(const std::filesystem::path& destination) : path(destination) {
@@ -67,20 +67,20 @@ public:
         if (fd == -1) io_error("creating temporary output");
         temp = std::move(name);
 #ifdef SHOVE_PASSWORDS
-        if (writer) write_raw(writer->prefix());
+        if (writer) write_all(fd, writer->prefix());
 #endif
     }
 
     void write(View bytes) {
 #ifdef SHOVE_PASSWORDS
-        if (writer) return writer->write(bytes, [&](View sealed) { write_raw(sealed); });
+        if (writer) return writer->write(bytes, [&](View sealed) { write_all(fd, sealed); });
 #endif
-        write_raw(bytes);
+        write_all(fd, bytes);
     }
 
     void commit() {
 #ifdef SHOVE_PASSWORDS
-        if (writer) write_raw(writer->finish());
+        if (writer) write_all(fd, writer->finish());
 #endif
         if (::close(std::exchange(fd, -1)) != 0) io_error("closing output");
         if (::link(temp.c_str(), path.c_str()) != 0) io_error("publishing output");

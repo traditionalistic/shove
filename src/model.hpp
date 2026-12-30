@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -234,23 +235,37 @@ inline int char_class(int byte) {
     return 0;
 }
 
+// All profiles share context lookup and the bit history. The weight layout
+// and update rules are part of the archive format.
+template<class Extension = void>
 class Predictor {
-    static constexpr int contexts = 23;
-    using Weights = std::array<int, contexts + 1>;
+    static constexpr bool extended = !std::is_void_v<Extension>;
+    static constexpr bool neural = requires { typename Extension::Network; };
+    static constexpr int contexts = extended ? 31 : 23;
+    static constexpr unsigned class_count = neural ? 512 : extended ? 4096 : 32;
+    static constexpr unsigned match_count = 13 * 32;
+    using Weights =
+        std::conditional_t<neural, std::array<std::int16_t, 64>, std::array<int, contexts + 1>>;
 
     static std::size_t bucket_count(std::size_t size) {
-        // Bound the context table at 64 MiB for small inputs and 256 MiB overall.
+        // The small-input cap is 64 MiB in both profiles.
         auto scale = std::bit_ceil(size);
-        if (scale > (4u << 20)) return std::min<std::size_t>(scale / 4, 1u << 22);
+        if (scale > (4u << 20)) {
+            auto count = std::min<std::size_t>(scale / 4, 1u << 22);
+            return extended ? count * 2 : count;
+        }
         return std::clamp<std::size_t>(scale * 2, 4096, 1u << 20);
     }
 
     std::vector<Bucket> buckets;
-    std::vector<std::uint32_t> matches;
+    std::vector<std::uint32_t> matches, longer_matches;
     std::array<std::uint32_t, contexts> keys{};
     Estimate frequencies[contexts][256];
-    Calibration calibration[256];
-    Weights by_order[19]{}, by_prefix[256]{}, by_byte[256]{}, by_class[288]{}, by_match[416]{};
+    std::conditional_t<extended, Extension, std::array<Calibration, 256>> profile;
+    Weights by_order[19]{}, by_prefix[256]{}, by_byte[extended ? 65536 + 256 : 256]{};
+    Weights by_class[9 * class_count]{};
+    Weights by_match[match_count + (extended ? 8 * 256 : 0)]{};
+    std::vector<Weights> by_history;
 
     Tracks tracks;
     std::uint32_t word = 0, prior_word = 0, older_word = 0, classes = 0;
@@ -258,20 +273,35 @@ class Predictor {
     int expected = 255;
     int text_score = 0;
 
-    void advance_match(View history, std::uint32_t hash) {
+    void advance_match(View history, std::uint32_t hash, std::uint32_t longer_hash) {
         if (history.size() < 4) return;
         auto& entry = matches[mix_hash(hash) & (matches.size() - 1)];
-        if (match_length && history.back() == expected) {
+        auto length_at = [&](unsigned pos) {
+            unsigned n = 0;
+            while (n < pos && n < 64 && history[history.size() - n - 1] == history[pos - n - 1]) ++n;
+            return n;
+        };
+        bool continuing = match_length && history.back() == expected;
+        if (continuing) {
             ++match_pos;
             ++match_length;
         } else {
             match_pos = entry;
-            match_length = 0;
-            while (match_length < match_pos && match_length < 64 &&
-                   history[history.size() - match_length - 1] == history[match_pos - match_length - 1])
-                ++match_length;
-            if (match_length < 4) match_length = 0;
+            match_length = length_at(entry);
         }
+        if constexpr (extended) {
+            // A common four-byte suffix may hide a much longer, older match.
+            auto& older = longer_matches[mix_hash(longer_hash) & (longer_matches.size() - 1)];
+            if (!continuing && match_length < 8 && older > match_length) {
+                auto length = length_at(older);
+                if (length > match_length) {
+                    match_pos = older;
+                    match_length = length;
+                }
+            }
+            older = std::uint32_t(history.size());
+        }
+        if (match_length < 4) match_length = 0;
         entry = std::uint32_t(history.size());
         expected = match_length ? history[match_pos] : 255;
     }
@@ -279,8 +309,9 @@ class Predictor {
     void prepare(View history, int last) {
         auto pos = history.size();
         int kind = char_class(last);
+        if constexpr (extended) profile.observe(pos, last, kind, word, older_word);
         if (kind == 1 || kind == 2 || kind == 7) {
-            word = word * 263 + (last | 32);
+            word = word * 263 + (extended && last >= 128 ? last : last | 32);
         } else if (word) {
             older_word = prior_word;
             prior_word = word;
@@ -288,12 +319,13 @@ class Predictor {
         }
         classes = (classes << 3) + kind;
         bool printable = last == 9 || last == 10 || last == 13 || (last >= 32 && last < 127);
-        text_score = std::clamp(text_score + (printable ? 1 : -6), -256, 256);
+        if constexpr (extended) printable |= last >= 128;
+        text_score = std::clamp(text_score + (printable ? 1 : (extended ? -9 : -6)), -256, 256);
 
         std::uint32_t suffix[15]{};
         for (unsigned i = 1; i <= 14; ++i)
             suffix[i] = suffix[i - 1] * 263 + (pos >= i ? history[pos - i] : 0);
-        advance_match(history, suffix[4]);
+        advance_match(history, suffix[4], suffix[8]);
         auto f = tracks.advance(history, match_length, match_pos);
 
         keys = {0,
@@ -324,6 +356,8 @@ class Predictor {
             keys[10] = history[pos - 3] * 256 + last;
             keys[18] = history[pos - 4] * 256 + history[pos - 2];
         }
+        if constexpr (extended)
+            profile.extend(keys, history, text_score > 0, prior_word, older_word, classes);
     }
 
     using Hashes = std::array<std::uint32_t, contexts>;
@@ -347,7 +381,10 @@ class Predictor {
 public:
     explicit Predictor(std::size_t size)
         : buckets(bucket_count(size)),
-          matches(std::clamp<std::size_t>(std::bit_ceil(size), 1024, 1u << 23)) {
+          matches(std::clamp<std::size_t>(std::bit_ceil(size), 1024, 1u << 23)),
+          longer_matches(extended ? matches.size() : 0) {
+        // Five three-bit byte classes for small blocks, six for larger ones.
+        if constexpr (extended) by_history.resize(size > (4u << 20) ? 1u << 18 : 1u << 15);
         for (auto& model : frequencies) {
             for (int i = 0; i < 256; ++i) {
                 int zeros = i & 15;
@@ -355,9 +392,11 @@ public:
                 model[i] = {(2 * ones + 1) * (1 << 23) / (zeros + ones + 1), 4};
             }
         }
-        for (auto& weights : by_order) {
-            weights.fill(8000);
-            weights.back() = 40000;
+        if constexpr (!neural) {
+            for (auto& weights : by_order) {
+                weights.fill(8000);
+                weights.back() = 40000;
+            }
         }
     }
 
@@ -365,6 +404,10 @@ public:
     Byte process(RangeCoder<reading>& coder, View history, int value) {
         const int last = history.empty() ? 0 : history.back();
         prepare(history, last);
+        unsigned byte_context = last;
+        if constexpr (extended) byte_context = profile.byte_context(keys[8], last);
+        auto class_context = (extended ? classes : classes >> 2) & (class_count - 1);
+        auto* history_weights = extended ? &by_history[classes & (by_history.size() - 1)] : nullptr;
         // After a long match one decision can replace eight full predictions.
         int strength = 0;
         if (match_length >= 1024) {
@@ -398,39 +441,60 @@ public:
                     auto state = trees[i][node - 1];
                     selected[i] = &frequencies[i][state];
                     signals[i] = tables.logit[selected[i]->probability >> 8];
+                    if constexpr (neural) profile.feature(signals, i, state);
                     if (i < 8) order += state != 0;
                 }
                 int guess = (expected >> shift) & 1;
-                signals.back() = strength ? (guess ? 256 : -256) * (strength + 2) : 0;
+                signals[contexts] = strength ? (guess ? 256 : -256) * (strength + 2) : 0;
 
                 Weights& order_weights = by_order[order + (strength ? 10 : 0)];
                 Weights& prefix_weights = by_prefix[prefix];
-                Weights& byte_weights = by_byte[last];
-                Weights& class_weights = by_class[order * 32 + ((classes >> 2) & 31)];
-                Weights& match_weights = by_match[strength * 32 + guess * 16 + (prefix & 15)];
-                std::int64_t sum = 0;
-                for (int i = 0; i <= contexts; ++i)
-                    sum += std::int64_t(signals[i]) *
-                           (order_weights[i] + prefix_weights[i] + byte_weights[i] + class_weights[i] +
-                            match_weights[i]);
-                int score = int(sum >> 16);
-                int probability = tables.probability(score);
-                int bit = calibration[prefix].code(coder, score, probability, (value >> shift) & 1);
+                Weights& byte_weights = by_byte[byte_context];
+                Weights& class_weights = by_class[order * class_count + class_context];
+                unsigned index = strength * 32 + guess * 16 + (prefix & 15);
+                if constexpr (extended) {
+                    if (!strength) index = match_count + (classes & 7) * 256 + prefix;
+                }
+                Weights& match_weights = by_match[index];
+                int actual = (value >> shift) & 1;
+                int bit;
+                if constexpr (neural) {
+                    bit = profile.mix(coder, keys, history.size(), prefix, order, strength, actual,
+                                      signals,
+                                      {&order_weights, &prefix_weights, &byte_weights, &class_weights,
+                                       &match_weights, history_weights});
+                } else {
+                    std::int64_t sum = 0;
+                    for (int i = 0; i <= contexts; ++i)
+                        sum +=
+                            std::int64_t(signals[i]) *
+                            (order_weights[i] + prefix_weights[i] + byte_weights[i] + class_weights[i] +
+                             match_weights[i] + (extended ? (*history_weights)[i] : 0));
+                    int score = int(sum >> 16);
+                    int probability = tables.probability(score);
+                    if constexpr (extended)
+                        bit = profile.code(coder, keys, prefix, score, probability, actual);
+                    else
+                        bit = profile[prefix].code(coder, score, probability, actual);
 
-                int error = (bit << 16) - probability;
-                // The weight arrays are disjoint. UBSan checks prevent vectorization.
+                    int error = (bit << 16) - probability;
+                    // The weight arrays are disjoint. UBSan checks prevent vectorization.
 #if defined(__clang__)
 #if !__has_feature(undefined_behavior_sanitizer)
 #pragma clang loop vectorize(assume_safety)
 #endif
 #endif
-                for (int i = 0; i <= contexts; ++i) {
-                    int delta = (error * signals[i] + (1 << 18)) >> 19;
-                    order_weights[i] = std::clamp(order_weights[i] + delta, -120000, 120000);
-                    prefix_weights[i] = std::clamp(prefix_weights[i] + delta, -120000, 120000);
-                    byte_weights[i] = std::clamp(byte_weights[i] + delta, -120000, 120000);
-                    class_weights[i] = std::clamp(class_weights[i] + delta, -120000, 120000);
-                    match_weights[i] = std::clamp(match_weights[i] + delta, -120000, 120000);
+                    for (int i = 0; i <= contexts; ++i) {
+                        int delta = (error * signals[i] + (1 << 18)) >> 19;
+                        order_weights[i] = std::clamp(order_weights[i] + delta, -120000, 120000);
+                        prefix_weights[i] = std::clamp(prefix_weights[i] + delta, -120000, 120000);
+                        byte_weights[i] = std::clamp(byte_weights[i] + delta, -120000, 120000);
+                        class_weights[i] = std::clamp(class_weights[i] + delta, -120000, 120000);
+                        match_weights[i] = std::clamp(match_weights[i] + delta, -120000, 120000);
+                        if constexpr (extended)
+                            (*history_weights)[i] =
+                                std::clamp((*history_weights)[i] + delta, -120000, 120000);
+                    }
                 }
 #if defined(__clang__)
 #pragma clang loop unroll_count(4)
@@ -449,8 +513,9 @@ public:
     }
 };
 
+template<class Extension = void>
 inline Bytes compress(View input, std::size_t limit) {
-    auto model = std::make_unique<Predictor>(input.size());
+    auto model = std::make_unique<Predictor<Extension>>(input.size());
     RangeCoder<false> coder;
     for (std::size_t i = 0; i < input.size(); ++i) {
         model->process(coder, input.first(i), input[i]);
@@ -461,9 +526,10 @@ inline Bytes compress(View input, std::size_t limit) {
     return std::move(coder.output);
 }
 
+template<class Extension = void>
 inline Bytes decompress(View input, std::size_t size) {
-    auto model = std::make_unique<Predictor>(size);
     RangeCoder<true> coder(input);
+    auto model = std::make_unique<Predictor<Extension>>(size);
     Bytes output(size);
     for (std::size_t i = 0; i < size; ++i) output[i] = model->process(coder, View(output).first(i), 0);
     coder.finish();

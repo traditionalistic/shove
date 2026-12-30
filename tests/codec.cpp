@@ -1,4 +1,4 @@
-#include "experimental.hpp"
+#include "adaptive.hpp"
 
 #include <random>
 #include <source_location>
@@ -61,6 +61,104 @@ void check_copies() {
         check(copy_decode(stream, expected.size()) == expected);
         rejects([&] { copy_decode(stream, expected.size() - 1); });
     }
+}
+
+void check_bitmap() {
+    std::mt19937 rng(309);
+    Bytes noise(1 << 16);
+    for (auto& b : noise) b = Byte(rng());
+    check(!bilevel::stride(noise));
+    check(!bilevel::stride(Bytes(8192)));
+    check(!bilevel::stride(Bytes(8192, 255)));
+    for (unsigned pitch : {bilevel::min_stride, 83u, bilevel::max_stride}) {
+        Bytes image(pitch * bilevel::min_rows);
+        for (unsigned i = 0; i < image.size(); ++i)
+            image[i] = (i % pitch + i / pitch) % 17 < 5 ? 255 : 0;
+        auto stream = bilevel::encode(image, pitch, image.size());
+        check(!stream.empty() && bilevel::decode(stream, image.size()) == image);
+        check(bilevel::encode(image, pitch, stream.size()).empty());
+        stream.pop_back();
+        rejects([&] { bilevel::decode(stream, image.size()); });
+    }
+    rejects([&] { bilevel::encode(noise, 0, noise.size()); });
+}
+
+void check_adaptive() {
+    std::mt19937 rng(214);
+    // Alternate text and fixed-width records across model update boundaries.
+    Bytes data;
+    for (unsigned i = 0; i < 2048; ++i) {
+        auto row = std::to_string(i) + "\tline " + std::to_string(i % 11) + "\n";
+        data.insert(data.end(), row.begin(), row.end());
+    }
+    for (unsigned i = 0; i < 4096; ++i) {
+        for (unsigned k = 0; k < 17; ++k) data.push_back(k % 3 ? Byte(k) : Byte(rng()));
+    }
+    auto encoded = compress<ExtendedContexts>(data, data.size());
+    check(!encoded.empty() && decompress<ExtendedContexts>(encoded, data.size()) == data);
+    check(compress<ExtendedContexts>(data, encoded.size()).empty());
+    auto sequential = adaptive::pack(data, {1}, adaptive::Search::full);
+    auto concurrent = adaptive::pack(data, {4}, adaptive::Search::full);
+    check(sequential.mode == concurrent.mode && sequential.data == concurrent.data);
+    check(sequential.data.size() <= encoded.size());
+    check(adaptive::unpack(std::move(concurrent), data.size(), {1}) == data);
+    check(adaptive::unpack(std::move(sequential), data.size(), {4}) == data);
+    check(!adaptive::prefer_experimental(data, {1}));
+    auto single = adaptive::pack(data, {1}, adaptive::Search::ultra);
+    auto parallel = adaptive::pack(data, {6}, adaptive::Search::ultra);
+    check(single.mode == parallel.mode && single.data == parallel.data);
+    check(adaptive::unpack(std::move(single), data.size(), {1}, true) == data);
+    auto neural = compress<NeuralContexts>(data, data.size());
+    check(!neural.empty() && decompress<NeuralContexts>(neural, data.size()) == data);
+    check(compress<NeuralContexts>(data, neural.size()).empty());
+}
+
+void check_bmp() {
+    std::mt19937 rng(163);
+    Bytes images;
+    for (unsigned channels : {1u, 3u, 4u}) {
+        for (unsigned width : {1u, 2u, 3u, 4u, 129u}) {
+            unsigned height = 17, stride = (width * channels + 3) & ~3u;
+            Bytes data(79 + height * stride + 7);
+            for (auto& b : data) b = Byte(rng());
+            auto set = [&](unsigned pos, unsigned value) {
+                for (int i = 0; i < 4; ++i) data[pos + i] = Byte(value >> (i * 8));
+            };
+            data[0] = 'B';
+            data[1] = 'M';
+            set(2, data.size());
+            set(10, 79);
+            set(14, 40);
+            set(18, width);
+            set(22, (width & 1) ? height : -height);
+            set(26, 1 + (channels * 8 << 16));
+            set(30, 0);
+            check(bmp::Image::parse(data, data.size()).stride == stride);
+            images.insert(images.end(), data.begin(), data.end());
+            set(22, 0x80000000u);
+            check(bmp::encode(data).empty());
+        }
+    }
+    for (bool smooth : {false, true}) {
+        auto encoded = bmp::encode(images, smooth);
+        check(bmp::decode(encoded, images.size()) == images);
+        rejects([&] { bmp::decode(encoded, images.size() - 1); });
+        rejects([&] { bmp::decode(encoded, images.size() + 1); });
+        encoded.pop_back();
+        rejects([&] { bmp::decode(encoded, images.size()); });
+    }
+    Bytes mixed{'B', 'M', 'x', 'y'};
+    mixed.insert(mixed.end(), images.begin(), images.end());
+    mixed.resize(mixed.size() + 1024, 'x');
+    auto run = bmp::locate(mixed);
+    check(run.offset == 4 && run.size == images.size());
+    auto encoded = bmp::encode_mixed(mixed, run, 2 * mixed.size());
+    check(!encoded.empty() && bmp::decode_mixed(encoded, mixed.size()) == mixed);
+    check(bmp::encode_mixed(mixed, run, encoded.size()).empty());
+    encoded[0] = 127;
+    rejects([&] { bmp::decode_mixed(encoded, mixed.size() - 1024); });
+    images.pop_back();
+    check(bmp::encode(images).empty());
 }
 
 void check_runs() {
@@ -580,6 +678,9 @@ void check_sort_boundaries(std::mt19937& random) {
 int main() {
     check_noise();
     check_copies();
+    check_bitmap();
+    check_bmp();
+    check_adaptive();
     check_runs();
     check_entropy_headers();
     check_streams();

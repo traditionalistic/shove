@@ -37,8 +37,8 @@ inline void write_int(Bytes& out, std::uint64_t n) {
     out.push_back(Byte(n));
 }
 
-// Lengths and offsets use at most five bytes. Only numeric residuals
-// may use the full 64 bits, with just one bit left in their tenth byte.
+// Block offsets use at most five bytes. Numeric residuals and solid file
+// sizes may use the full 64 bits, with one bit left in the tenth byte.
 template<unsigned bytes = 5>
 inline std::uint64_t read_int(View& input) {
     static_assert(bytes == 5 || bytes == 10);
@@ -62,11 +62,15 @@ void find_matches(View base, View target, Visit visit) {
     auto entries = self ? base.size() / 2 : base.size();
     auto slots = std::bit_ceil(std::max<std::size_t>(entries, 2));
     std::vector<std::uint32_t> index(slots, UINT32_MAX);
-    // Both a 16 MiB reference and a 64 MiB block sampled every fourth byte
-    // fit in 24 bits. The remaining byte rejects collisions before a cache miss.
+    // A reference or a sampled 64 MiB block needs 24 bits for the position.
+    // At 128 MiB we still have seven bits to reject most hash collisions.
     unsigned stride_shift = self ? 2 : 0;
     unsigned slot_shift = 64 - std::countr_zero(slots);
-    auto tag = base.size() <= (1u << (24 + stride_shift)) ? 0xff000000u : 0u;
+    std::uint32_t tag = 0;
+    if (base.size() <= (1u << (24 + stride_shift)))
+        tag = 0xff000000u;
+    else if (base.size() <= (1u << (25 + stride_shift)))
+        tag = 0xfe000000u;
     auto hash = [](std::uint64_t value) { return std::uint32_t(value) * 0x9e3779b97f4a7c15ull; };
     auto add = [&](std::size_t j) {
         auto h = hash(word(&base[j]));

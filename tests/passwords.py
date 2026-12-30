@@ -147,6 +147,24 @@ class ProtectedArchives(PasswordTest):
         self.restored.unlink()
         self.reject(UNFINISHED, line=b"interoperability test")
 
+    def test_solid_directory(self):
+        private = self.root / "private"
+        private.mkdir()
+        name = "Confidential document.bin"
+        data = random.Random(44).randbytes(2 * RECORD_SIZE)
+        (private / name).write_bytes(data)
+        (private / "empty").mkdir()
+        self.check_command("pack", PASSWORD_STDIN, "--fast", "private", "archive")
+        sealed = self.archive.read_bytes()
+        self.assertTrue(sealed.startswith(b"SHE1"))
+        self.assertNotIn(name.encode(), sealed)
+        self.assertNotIn(data[:256], sealed)
+        self.reject(sealed, line=b"wrong", error=b"wrong password")
+        self.reject(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+        self.check_command("unpack", PASSWORD_STDIN, "archive", "restored")
+        self.assertEqual((self.restored / name).read_bytes(), data)
+        self.assertTrue((self.restored / "empty").is_dir())
+
     def test_invalid_input(self):
         (self.root / "reference").write_bytes(REFERENCE)
         self.check_command("pack", "--password", "source", "missing", code=1, error=b"--password-stdin")
@@ -260,6 +278,9 @@ class ProtectedArchives(PasswordTest):
         for flags, data in [
             ([], b""),
             ([], b"abcd" * 1500),
+            (["--auto"], rng.randbytes(4096)),
+            (["--ultra"], b"an encrypted file with repeated data\n" * 1000),
+            (["--max"], "".join(f"Строка {i}, номер {i % 17}.\n" for i in range(800)).encode()),
             (["--experimental"], rng.randbytes(13 << 20) * 2),
         ]:
             self.source.write_bytes(data)

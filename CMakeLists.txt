@@ -116,6 +116,8 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME roundtrip COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/roundtrip.py $<TARGET_FILE:shove>)
+        add_test(NAME solid COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/solid.py $<TARGET_FILE:shove>)
         add_test(NAME passwords COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/passwords.py $<TARGET_FILE:shove> $<BOOL:${SHOVE_WITH_PASSWORDS}>)
     endif()

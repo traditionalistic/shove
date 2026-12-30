@@ -1,10 +1,10 @@
-.TH SHOVE 5 "2026-12-27" "Shove" "File Formats"
+.TH SHOVE 5 "2026-12-30" "Shove" "File Formats"
 .SH NAME
 shove \- Shove archive, binary patch and password-protected file formats
 .SH DESCRIPTION
-A Shove file contains one byte sequence or a patch for reconstructing one.
+A Shove file contains a single-file archive, a directory archive or a binary patch.
 Its first four bytes are an ASCII signature.
-File names, permissions and timestamps are absent.
+Only directory archives store names.
 The file extension is arbitrary.
 .PP
 All fixed-width integers below are unsigned and little-endian.
@@ -22,6 +22,24 @@ Fast archive created by
 .BR "shove pack \-\-fast" .
 The block limit is 12 MiB.
 .TP
+.B SHV3
+Archive created by
+.B shove pack \-\-auto
+or
+.BR "shove pack \-\-max" .
+The block limit is 128 MiB.
+The selection strategy is not stored.
+.TP
+.B SHV4
+Archive with additional models created by
+.BR "shove pack \-\-ultra" .
+The block limit is 128 MiB.
+.TP
+.B SHS1
+Solid directory archive created by
+.B shove pack
+in any compression mode.
+.TP
 .B SHX1
 Experimental archive created by
 .BR "shove pack \-\-experimental" .
@@ -38,7 +56,7 @@ See
 .B ENCRYPTION
 below.
 .SH HEADER
-An unencrypted archive or patch starts with its four-byte signature
+An unencrypted single-file archive or patch starts with its four-byte signature
 followed by the eight-byte size
 .I N
 of the restored file.
@@ -54,10 +72,39 @@ exceeds 12 MiB, the next byte selects the block limit.
 Zero selects 12 MiB, one selects 256 MiB.
 Other values are invalid.
 Without this byte the limit is 12 MiB.
+.SS SHS1 directory header
+The SHS1 signature precedes an ordinary SHV1, SHV2, SHV3, SHV4 or SHX1 header.
+.I N
+is the sum of all file sizes.
+Next come the four-byte uncompressed catalog length (2 bytes to 64 MiB)
+and the catalog stored in SHV2 blocks.
+Each catalog block decodes to 12 MiB except the last, which holds the remainder.
+The selected format's data blocks follow the catalog.
+.PP
+Catalog integers use the shortest encoding in groups of seven bits,
+least significant group first.
+The high bit indicates another byte follows.
+Two integers give the subdirectory count and the file count.
+The total may not exceed 1048576.
+All directory entries precede all file entries.
+.PP
+Each entry stores the parent number, name length and name bytes.
+Parent zero denotes the root.
+Other numbers refer to earlier directories in order, starting at one.
+Nesting is limited to 128 levels below the root.
+Each name is a single component of 1 to 1023 bytes.
+The names dot and dot-dot are invalid, as are NUL, slash and backslash
+anywhere in a name.
+A file entry ends with a variable-length unsigned 64-bit integer.
+Its low bit gives the owner execute flag and the remaining bits give the file size.
+.PP
+The file contents form a single stream in catalog order without padding.
+File boundaries need not coincide with block boundaries.
 .SH BLOCKS
 If
 .I N
-is zero, the trailer immediately follows the header.
+is zero, there are no data blocks.
+SHS1 still has a catalog.
 Otherwise, let
 .I K
 be the result of dividing
@@ -68,7 +115,7 @@ SHV1 uses blocks of
 divided by
 .I K
 and rounded up to a whole byte.
-SHV2 and SHX1 round this size up to a multiple of four bytes.
+SHV2, SHV3, SHV4 and SHX1 round this size up to a multiple of four bytes.
 SHD1 always uses 16 MiB.
 In all formats the last block contains only the remaining bytes.
 Decoded lengths are implicit.
@@ -121,14 +168,74 @@ and 22 through 24.
 Flag 0x80 selects an older rank model.
 The two flags are mutually exclusive.
 Older readers may reject flag 0x40 and modes 23 and 24.
+.SS SHV3
+Modes 2, 16 through 23 and 32 through 39 have the same meaning as in SHV1.
+Mode 3 is invalid.
+.PP
+Mode 4 codes a one-bit raster, most significant bit first.
+A two-byte row length precedes a range-coded stream.
+The length must be between 16 and 2048 bytes and divide the decoded
+size into at least eight whole rows.
+.PP
+Mode 5 uses an extended model with 31 contexts.
+Mode 6 applies the same model after converting relative x86 branch
+addresses to absolute positions modulo 2 to the power of 25.
+Mode 7 uses the extended model on the bytes in reverse order.
+.PP
+With bit 0x80 set, the remaining seven bits select SHX1 mode 4 through
+24, including flag 0x40 where applicable.
+For example, 0x86 selects an SHX1 frame.
+Only frames can use this bit for decoded blocks larger than 12 MiB.
+The SHX1 window byte is absent.
+The CRC uses the full stored mode byte.
+.SS SHV4
+All SHV3 modes are available along with six additional modes.
+Mode 8 uses a two-layer network to combine predictions from 31 contexts
+and a match model.
+The encoder and decoder update the weights after each predicted bit.
+At 64 KiB and 256 KiB into the model input, the hidden layer reduces
+its learning rate and gives more weight to the output layer's error.
+Modes 9 and 10 use this network after the x86 transform and byte reversal,
+respectively.
+.PP
+Mode 11 uses the network on reordered TAR data.
+The ustar headers in original order are followed by the terminal zero records,
+the per-file padding bytes and the file contents stably sorted by extension.
+The headers determine the inverse permutation.
+.PP
+Mode 12 codes a sequence of uncompressed 8-, 24- or 32-bit BMP files.
+The first byte selects one of four variants.
+Variants 0 and 1 store the bytes before and after each raster verbatim,
+followed by one rANS stream of prediction errors and row padding.
+Variant 1 uses a smoothed predictor.
+.PP
+Variant 2 stores a single 24- or 32-bit image with a palette.
+After the bytes before and after the raster, one byte gives the palette
+size minus one. The colors follow in order of first appearance,
+using 3 or 4 bytes each.
+Each row contains one byte per palette index and the original row padding.
+If the stored rows occupy less than this length, they use mode 8.
+.PP
+Variant 3 stores separate streams for images of at least 4096 bytes each.
+Each stream is prefixed by its length in seven-bit groups.
+Only variants 0, 1 and 2 can occur inside these streams.
+.PP
+Mode 13 applies mode 12 to a region of the block.
+The region offset, original length and encoded length use the same
+seven-bit integer encoding as in SHS1.
+The mode 12 payload precedes the concatenated bytes outside the region.
+If these remaining bytes occupy less than their original length,
+they use mode 8.
 .SH TRAILER
 SHD1 first stores the 32-byte SHA-256 digest of the entire base file,
 including any unused suffix.
-Every format then stores the 32-byte SHA-256 digest of the restored file.
-Both digests are binary.
+The trailer ends with the 32-byte SHA-256 digest of the restored file.
+For SHS1 the digest covers the four bytes SHS1, the uncompressed catalog
+and all file contents in catalog order.
+All digests are binary.
 Trailing data is invalid.
 .PP
-An empty standalone archive is 44 bytes.
+An empty file occupies 44 bytes and an empty directory occupies 63 bytes.
 A patch producing an empty file is 84 bytes.
 The checksums detect corruption without authenticating the sender.
 .SH ENCRYPTION

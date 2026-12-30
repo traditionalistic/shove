@@ -140,18 +140,22 @@ inline unsigned find_period(View sample, bool local) {
     return period;
 }
 
+inline bool has_branches(View sample) {
+    unsigned branches = 0, other = 0;
+    for (unsigned i = 0; i + 4 < sample.size(); ++i) {
+        if ((sample[i] & 0xfe) != 0xe8) continue;
+        if (sample[i + 4] == 0 || sample[i + 4] == 255)
+            ++branches;
+        else
+            ++other;
+        i += 4;
+    }
+    return branches > sample.size() / 200 && branches > other;
+}
+
 inline unsigned choose(View sample, bool local) {
     if (!local) {
-        unsigned branches = 0, other = 0;
-        for (unsigned i = 0; i + 4 < sample.size(); ++i) {
-            if ((sample[i] & 0xfe) != 0xe8) continue;
-            if (sample[i + 4] == 0 || sample[i + 4] == 255)
-                ++branches;
-            else
-                ++other;
-            i += 4;
-        }
-        if (branches > sample.size() / 200 && branches > other) return 1;
+        if (has_branches(sample)) return 1;
         auto candidate = candidate_filter(sample);
         if (candidate >= decimals) {
             Bytes trial(sample.begin(), sample.end());

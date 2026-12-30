@@ -37,6 +37,11 @@ def measure(command, output):
 
 
 def optional_commands(source, archive, restored):
+    yield (
+        "kgb2-9",
+        ["kgb2-bench", "c", "9", source, archive],
+        ["kgb2-bench", "d", archive, restored],
+    )
     for level in (1, 6, 9):
         pack = ["zip", "-q", "-j", "-X", f"-{level}", archive, source]
         yield f"zip{level}", pack, ["unzip", "-p", archive]
@@ -78,7 +83,8 @@ def commands(args, source, archive, restored):
     yield "shove", [exe, "pack", source, archive], unpack
     yield "fast", [exe, "pack", "--fast", source, archive], unpack
     if args.only:
-        yield "experimental", [exe, "pack", "--experimental", source, archive], unpack
+        for mode in ("auto", "max", "ultra", "experimental"):
+            yield mode, [exe, "pack", "--" + mode, source, archive], unpack
         yield from optional_commands(source, archive, restored)
     if baseline:
         flags = [] if args.baseline_mode == "shove" else ["--" + args.baseline_mode]
@@ -180,7 +186,7 @@ def parse_args():
     parser.add_argument("--baseline", help="another shove binary to compare")
     parser.add_argument(
         "--baseline-mode",
-        choices=("shove", "fast", "experimental"),
+        choices=("shove", "auto", "max", "ultra", "fast", "experimental"),
         default="fast",
         help="packing mode for the baseline binary (default fast)",
     )
@@ -199,7 +205,7 @@ def parse_args():
     )
     parser.add_argument(
         "--only",
-        help="comma-separated methods, e.g. fast,experimental,zip6,zip6bsd,zip9,rar3,rar3t4,rar5d256",
+        help="comma-separated methods, e.g. shove,auto,max,ultra,fast,experimental,kgb2-9,zip6,rar3",
     )
     parser.add_argument(
         "--repeat", type=int, default=1, help="trials per file, reversing method order each time"

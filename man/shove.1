@@ -1,10 +1,10 @@
-.TH SHOVE 1 "2026-12-27" "Shove" "User Commands"
+.TH SHOVE 1 "2026-12-30" "Shove" "User Commands"
 .SH NAME
-shove \- compress one file or transfer changes between two versions
+shove \- compress files and directories or transfer changes between two file versions
 .SH SYNOPSIS
 .HP 11
 .B shove pack
-.RB [ \-\-fast " | " \-\-experimental ]
+.RB [ \-\-auto " | " \-\-max " | " \-\-ultra " | " \-\-fast " | " \-\-experimental ]
 .RB [ \-p " | " \-\-password\-stdin ]
 .RB [ \-\- ]
 .I input\~archive
@@ -28,30 +28,30 @@ shove \- compress one file or transfer changes between two versions
 .BR \-h " | " \-\-help
 .SH DESCRIPTION
 .B shove
-compresses and restores the contents of a single file byte for byte.
+compresses files and directories without loss.
 It can also create a binary patch for a recipient who already has
 the exact base file.
-File names, permissions and timestamps are omitted.
+A single-file archive stores only the file contents.
 .PP
 All file operands are paths.
 Inputs must be seekable and have a known length.
 A dash is a file name.
 Standard input is reserved for
 .BR \-\-password\-stdin .
-The last operand names a new file.
+The last operand names a new output path.
 .SH COMMANDS
 .TP
 .B pack
 Compress
 .I input
-into a self-contained
+(a file or directory) into a self-contained
 .IR archive .
 The default mode uses context mixing (SHV1).
 .TP
 .B unpack
 Restore
 .I archive
-to
+to a new file or directory named
 .IR output .
 The header selects the decoder regardless of the file extension.
 .TP
@@ -75,6 +75,36 @@ The length and SHA-256 digest of the entire base must match,
 including any part beyond the end of the new file.
 .SH OPTIONS
 Place options after the command and before the first path.
+Only
+.B pack
+accepts a compression mode.
+Choose at most one.
+.TP
+.B \-\-auto
+Write SHV3.
+For blocks of at least 4 MiB, compare context mixing and the SHX1
+encoder on a 1 MiB sample from the middle.
+Noisy blocks and likely one-bit images have separate selection rules.
+The sample can miss structure elsewhere in the block.
+.TP
+.B \-\-max
+Write SHV3 and keep the shortest result among the methods tried
+on each block.
+Candidates include an extended context model and a model for one-bit images.
+The encoder may also try adjusting x86 branch addresses or processing
+the bytes in reverse order.
+This mode can use more than 1 GiB of memory while packing.
+Both SHV3 modes require a reader with SHV3 support.
+.TP
+.B \-\-ultra
+Write SHV4.
+In addition to the candidates used by
+.BR \-\-max ,
+try a two-layer neural network trained during compression
+and reversible transforms for TAR and uncompressed BMP data.
+Keep the shortest candidate for each block.
+Packing may take longer and require several GiB of memory.
+Reading the result requires SHV4 support.
 .TP
 .B \-\-fast
 Use SHV2 for
@@ -87,7 +117,6 @@ Use SHX1 for
 This mode can exploit long repetitions, structured records, pixel data
 and audio samples.
 Older versions of Shove may be unable to read the result.
-Choose at most one compression mode.
 .TP
 .BR \-p ", " \-\-password
 Prompt on the terminal with echo disabled.
@@ -116,6 +145,33 @@ Use this before a first path that begins with a dash.
 .BR \-h ", " \-\-help
 Show usage and the availability of password support, then exit.
 Use this option without a command.
+.SH DIRECTORIES
+Given a directory,
+.B pack
+creates a solid SHS1 archive using the selected compression mode.
+Files with the same extension are grouped together.
+Compression history is shared across files within each block
+and reset at block boundaries.
+No intermediate TAR file is created.
+Extraction restores the entire tree.
+.B diff
+and
+.B apply
+operate on individual files only.
+.PP
+The output path becomes the root of the restored tree.
+The archive preserves relative names, regular files, empty directories
+and the owner execute bit.
+Directories and executable files get mode 0700, other files 0600.
+Timestamps, owners, extended attributes and hard link relationships are omitted.
+Symbolic links and special files in the tree cause an error.
+Keep the input tree unchanged during compression.
+.PP
+SHS1 allows up to 1048576 entries, 128 directory levels below the root
+and 64 MiB of uncompressed catalog data.
+Backslashes in names are rejected.
+Extraction fails if two names collide on the destination file system.
+Password protection encrypts the catalog along with the data.
 .SH PASSWORDS
 By default,
 .B pack
@@ -139,14 +195,16 @@ The last line may end at EOF.
 Passwords cannot be supplied as command-line arguments.
 A lost password cannot be recovered by Shove.
 .SH OUTPUT FILES
-The destination directory must exist and support hard links.
+The parent directory must exist.
 .B shove
-writes a private temporary file named
+writes a private temporary file or directory named
 .B .shove.XXXXXX
 in that directory.
-It publishes the result with a hard link only after all checks succeed.
+After all checks succeed, it publishes a file with a hard link
+or renames the entire directory.
+The file system must support the corresponding operation.
 Existing paths, including symbolic links, are never replaced.
-An abrupt termination can leave a temporary file containing decoded data.
+An abrupt termination can leave temporary data on disk.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -167,6 +225,28 @@ Create a fast archive and verify the restored bytes.
 shove pack \-\-fast input.bin data.shv
 shove unpack data.shv restored.bin
 cmp input.bin restored.bin
+.RE
+.fi
+.PP
+Compare automatic selection and a full search.
+Use the same unpack command for either archive.
+.PP
+.nf
+.RS 4
+shove pack \-\-auto book.txt auto.shv
+shove pack \-\-max book.txt max.shv
+wc \-c auto.shv max.shv
+shove unpack max.shv copy.txt
+.RE
+.fi
+.PP
+Protect a directory with a password and restore it under a new name.
+.PP
+.nf
+.RS 4
+shove pack \-\-ultra \-p src src.she
+shove unpack src.she restored
+diff \-r src restored
 .RE
 .fi
 .PP
